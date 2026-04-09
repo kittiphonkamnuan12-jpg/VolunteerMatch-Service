@@ -125,12 +125,15 @@ async fn main() -> std::io::Result<()> {
             )
             // API routes
             .service(handlers::health::health_check)
-            .service(handlers::volunteer::register_volunteer)
-            .service(handlers::volunteer::update_location)
-            .service(handlers::volunteer::get_location)
-            .service(handlers::task::create_task)
-            .service(handlers::task::search_tasks)
-            .service(handlers::match_handler::match_volunteer)
+            .service(
+                web::scope("/v1")
+                    .service(handlers::volunteer::register_volunteer)
+                    .service(handlers::volunteer::update_location)
+                    .service(handlers::volunteer::get_location)
+                    .service(handlers::task::create_task)
+                    .service(handlers::task::search_tasks)
+                    .service(handlers::match_handler::match_volunteer),
+            )
     })
     .bind((host, port))?
     .run()

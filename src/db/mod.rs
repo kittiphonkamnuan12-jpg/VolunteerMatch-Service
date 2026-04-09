@@ -58,7 +58,8 @@ impl Db {
         let rows = sqlx::query(
             "UPDATE volunteers \
              SET last_lat = $1, last_lng = $2, location_updated_at = $3 \
-             WHERE volunteer_id = $4",
+             WHERE volunteer_id = $4 \
+             AND (location_updated_at IS NULL OR location_updated_at < $3)",
         )
         .bind(lat)
         .bind(lng)

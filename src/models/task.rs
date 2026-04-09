@@ -35,7 +35,10 @@ pub struct TaskSummary {
     pub task_id: String,
     pub title: String,
     pub urgency: String,
+    pub required_skills: Vec<String>,
+    pub location_id: String,
     pub volunteers_needed: i64,
+    pub volunteers_matched: i64,
     pub status: String,
 }
 

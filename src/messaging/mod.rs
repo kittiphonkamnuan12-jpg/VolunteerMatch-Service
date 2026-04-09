@@ -34,6 +34,7 @@ impl Messenger {
         let now = Utc::now().to_rfc3339();
 
         let body: Value = json!({
+            "schemaVersion": "v1",
             "event": "volunteer.location_updated",
             "volunteer_id": volunteer_id,
             "lat": lat,
@@ -87,6 +88,7 @@ impl Messenger {
         let now = Utc::now().to_rfc3339();
 
         let body: Value = json!({
+            "schemaVersion": "v1",
             "event": "match.status_changed",
             "match_id": match_id,
             "task_id": task_id,

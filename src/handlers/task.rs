@@ -9,7 +9,7 @@ use crate::models::task::{CreateTaskRequest, SearchTasksQuery, Task, TaskSummary
 
 #[utoipa::path(
     post,
-    path = "/tasks",
+    path = "/v1/tasks",
     request_body = CreateTaskRequest,
     responses(
         (status = 201, description = "Task created"),
@@ -68,7 +68,7 @@ pub async fn create_task(
 
 #[utoipa::path(
     get,
-    path = "/tasks",
+    path = "/v1/tasks",
     params(
         ("location_id" = Option<String>, Query, description = "Filter by location"),
         ("required_skills" = Option<String>, Query, description = "Filter by skill"),
@@ -107,7 +107,10 @@ pub async fn search_tasks(
             task_id: t.task_id,
             title: t.title,
             urgency: t.urgency,
+            required_skills: t.required_skills,
+            location_id: t.location_id,
             volunteers_needed: t.volunteers_needed,
+            volunteers_matched: t.volunteers_matched,
             status: t.status,
         })
         .collect();

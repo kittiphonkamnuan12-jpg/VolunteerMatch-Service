@@ -1,15 +1,75 @@
 use actix_web::{post, web, HttpResponse};
 use chrono::Utc;
 use uuid::Uuid;
-use log::info;
+use log::{info, warn};
+use std::time::Duration;
 
 use crate::AppState;
 use crate::errors::AppError;
 use crate::models::match_model::{Match, MatchResponse, MatchVolunteerRequest};
 
+/// Call Incident Service to verify the incident is ACTIVE.
+/// Retries up to 3 times with exponential backoff (1s, 2s, 4s).
+/// Returns Err(AppError::UnprocessableEntity) if unavailable after all retries.
+async fn validate_incident_active(incident_id: &str) -> Result<(), AppError> {
+    let base_url = std::env::var("INCIDENT_SERVICE_URL")
+        .unwrap_or_else(|_| "http://incident-service".to_string());
+    let url = format!("{}/incidents/{}", base_url, incident_id);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+
+    let mut delay_secs = 1u64;
+    for attempt in 1..=3 {
+        match client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                // Parse body and verify incident status is ACTIVE or VERIFIED
+                let body: serde_json::Value = resp
+                    .json()
+                    .await
+                    .unwrap_or(serde_json::Value::Null);
+                let status = body
+                    .get("status")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("");
+                if status == "ACTIVE" || status == "VERIFIED" {
+                    return Ok(());
+                }
+                warn!(
+                    "[INCIDENT] attempt {}: incident status is '{}', not ACTIVE/VERIFIED",
+                    attempt, status
+                );
+                return Err(AppError::UnprocessableEntity(format!(
+                    "incident is not active (status={})",
+                    status
+                )));
+            }
+            Ok(resp) => {
+                warn!(
+                    "[INCIDENT] attempt {}: received non-2xx status {}",
+                    attempt,
+                    resp.status()
+                );
+            }
+            Err(e) => {
+                warn!("[INCIDENT] attempt {}: request error: {}", attempt, e);
+            }
+        }
+        if attempt < 3 {
+            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+            delay_secs *= 2;
+        }
+    }
+
+    Err(AppError::UnprocessableEntity(
+        "incident service unavailable".to_string(),
+    ))
+}
+
 #[utoipa::path(
     post,
-    path = "/tasks/{task_id}/match",
+    path = "/v1/tasks/{task_id}/match",
     params(
         ("task_id" = String, Path, description = "Task ID")
     ),
@@ -41,6 +101,9 @@ pub async fn match_volunteer(
         .get_task(&task_id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("task {} not found", task_id)))?;
+
+    // Validate incident is ACTIVE/VERIFIED via Incident Service
+    validate_incident_active(&task.incident_id).await?;
 
     // Task must be open or partially_filled
     if task.status != "open" && task.status != "partially_filled" {

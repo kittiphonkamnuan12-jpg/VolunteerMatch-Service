@@ -12,7 +12,7 @@ use crate::models::volunteer::{
 
 #[utoipa::path(
     post,
-    path = "/volunteers",
+    path = "/v1/volunteers",
     request_body = RegisterVolunteerRequest,
     responses(
         (status = 201, description = "Volunteer registered", body = RegisterVolunteerResponse),
@@ -64,7 +64,7 @@ pub async fn register_volunteer(
 
 #[utoipa::path(
     patch,
-    path = "/volunteers/{volunteer_id}/location",
+    path = "/v1/volunteers/{volunteer_id}/location",
     params(
         ("volunteer_id" = String, Path, description = "Volunteer ID")
     ),
@@ -124,7 +124,7 @@ pub async fn update_location(
 
 #[utoipa::path(
     get,
-    path = "/volunteers/{volunteer_id}/location",
+    path = "/v1/volunteers/{volunteer_id}/location",
     params(
         ("volunteer_id" = String, Path, description = "Volunteer ID")
     ),
