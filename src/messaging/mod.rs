@@ -1,3 +1,4 @@
+use async_trait::async_trait;
 use aws_sdk_sns::Client as SnsClient;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -5,6 +6,24 @@ use chrono::Utc;
 use log::{info, error};
 
 use crate::errors::AppError;
+
+#[async_trait]
+pub trait MessengerTrait: Send + Sync {
+    async fn publish_location_updated(
+        &self,
+        volunteer_id: &str,
+        lat: f64,
+        lng: f64,
+    ) -> Result<(), AppError>;
+
+    async fn publish_match_status_changed(
+        &self,
+        match_id: &str,
+        task_id: &str,
+        volunteer_id: &str,
+        status: &str,
+    ) -> Result<(), AppError>;
+}
 
 pub struct Messenger {
     pub sns: SnsClient,
@@ -22,9 +41,11 @@ impl Messenger {
                 .unwrap_or_default(),
         }
     }
+}
 
-    /// Publish volunteer.location_updated event to SNS
-    pub async fn publish_location_updated(
+#[async_trait]
+impl MessengerTrait for Messenger {
+    async fn publish_location_updated(
         &self,
         volunteer_id: &str,
         lat: f64,
@@ -77,7 +98,7 @@ impl Messenger {
     }
 
     /// Publish match.status_changed event to SNS
-    pub async fn publish_match_status_changed(
+    async fn publish_match_status_changed(
         &self,
         match_id: &str,
         task_id: &str,

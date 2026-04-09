@@ -18,6 +18,12 @@ pub struct MatchVolunteerRequest {
     pub volunteer_id: String,
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UpdateMatchStatusRequest {
+    /// confirmed | declined | completed
+    pub status: String,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct MatchResponse {
     pub match_id: String,

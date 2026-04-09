@@ -7,7 +7,7 @@ use crate::AppState;
 use crate::errors::AppError;
 use crate::models::volunteer::{
     RegisterVolunteerRequest, RegisterVolunteerResponse,
-    UpdateLocationRequest, LocationResponse, Volunteer,
+    UpdateLocationRequest, LocationResponse, Volunteer, VolunteerProfile,
 };
 
 #[utoipa::path(
@@ -42,6 +42,7 @@ pub async fn register_volunteer(
         volunteer_id: format!("VOL-{}", &Uuid::new_v4().to_string()[..8].to_uppercase()),
         name: req.name,
         phone: req.phone,
+        email: req.email,
         skills: req.skills,
         area: req.area,
         availability: "available".to_string(),
@@ -158,4 +159,279 @@ pub async fn get_location(
         lng,
         location_updated_at: volunteer.location_updated_at.unwrap_or_else(Utc::now),
     }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/volunteers/{volunteer_id}",
+    params(
+        ("volunteer_id" = String, Path, description = "Volunteer ID")
+    ),
+    responses(
+        (status = 200, description = "Volunteer profile", body = VolunteerProfile),
+        (status = 404, description = "Volunteer not found")
+    ),
+    tag = "Volunteers"
+)]
+#[get("/volunteers/{volunteer_id}")]
+pub async fn get_volunteer_profile(
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+) -> Result<HttpResponse, AppError> {
+    let volunteer_id = path.into_inner();
+
+    let v = state
+        .db
+        .get_volunteer(&volunteer_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("volunteer {} not found", volunteer_id)))?;
+
+    Ok(HttpResponse::Ok().json(VolunteerProfile {
+        volunteer_id: v.volunteer_id,
+        name: v.name,
+        phone: v.phone,
+        email: v.email,
+        skills: v.skills,
+        area: v.area,
+        availability: v.availability,
+        created_at: v.created_at,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::{http::StatusCode, test, App};
+
+    use crate::test_helpers::{make_state, test_volunteer, MockDb};
+
+    #[actix_web::test]
+    async fn register_volunteer_empty_name_returns_400() {
+        let app = test::init_service(
+            App::new()
+                .app_data(make_state(MockDb::new()))
+                .service(register_volunteer),
+        )
+        .await;
+
+        let body = serde_json::json!({
+            "name": "",
+            "phone": "0812345678",
+            "skills": ["driving"],
+            "area": "BKK"
+        });
+        let req = test::TestRequest::post()
+            .uri("/volunteers")
+            .set_json(&body)
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[actix_web::test]
+    async fn register_volunteer_empty_skills_returns_400() {
+        let app = test::init_service(
+            App::new()
+                .app_data(make_state(MockDb::new()))
+                .service(register_volunteer),
+        )
+        .await;
+
+        let body = serde_json::json!({
+            "name": "สมชาย",
+            "phone": "0812345678",
+            "skills": [],
+            "area": "BKK"
+        });
+        let req = test::TestRequest::post()
+            .uri("/volunteers")
+            .set_json(&body)
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[actix_web::test]
+    async fn register_volunteer_empty_area_returns_400() {
+        let app = test::init_service(
+            App::new()
+                .app_data(make_state(MockDb::new()))
+                .service(register_volunteer),
+        )
+        .await;
+
+        let body = serde_json::json!({
+            "name": "สมชาย",
+            "phone": "0812345678",
+            "skills": ["driving"],
+            "area": ""
+        });
+        let req = test::TestRequest::post()
+            .uri("/volunteers")
+            .set_json(&body)
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[actix_web::test]
+    async fn register_volunteer_valid_returns_201_with_id() {
+        let app = test::init_service(
+            App::new()
+                .app_data(make_state(MockDb::new()))
+                .service(register_volunteer),
+        )
+        .await;
+
+        let body = serde_json::json!({
+            "name": "สมชาย ใจดี",
+            "phone": "0812345678",
+            "email": "somchai@example.com",
+            "skills": ["driving"],
+            "area": "BKK"
+        });
+        let req = test::TestRequest::post()
+            .uri("/volunteers")
+            .set_json(&body)
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert!(body["volunteer_id"].as_str().unwrap().starts_with("VOL-"));
+        assert_eq!(body["availability"], "available");
+    }
+
+    #[actix_web::test]
+    async fn update_location_lat_too_low_returns_400() {
+        let db = MockDb::new().with_volunteer(test_volunteer("VOL-TEST0001"));
+        let app = test::init_service(
+            App::new()
+                .app_data(make_state(db))
+                .service(update_location),
+        )
+        .await;
+
+        let req = test::TestRequest::patch()
+            .uri("/volunteers/VOL-TEST0001/location")
+            .set_json(&serde_json::json!({"lat": 4.0, "lng": 100.5}))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[actix_web::test]
+    async fn update_location_lng_out_of_range_returns_400() {
+        let db = MockDb::new().with_volunteer(test_volunteer("VOL-TEST0001"));
+        let app = test::init_service(
+            App::new()
+                .app_data(make_state(db))
+                .service(update_location),
+        )
+        .await;
+
+        let req = test::TestRequest::patch()
+            .uri("/volunteers/VOL-TEST0001/location")
+            .set_json(&serde_json::json!({"lat": 13.7, "lng": 110.0}))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[actix_web::test]
+    async fn update_location_volunteer_not_found_returns_404() {
+        let app = test::init_service(
+            App::new()
+                .app_data(make_state(MockDb::new()))
+                .service(update_location),
+        )
+        .await;
+
+        let req = test::TestRequest::patch()
+            .uri("/volunteers/VOL-NOTEXIST/location")
+            .set_json(&serde_json::json!({"lat": 13.7, "lng": 100.5}))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[actix_web::test]
+    async fn update_location_valid_returns_200() {
+        let db = MockDb::new().with_volunteer(test_volunteer("VOL-TEST0001"));
+        let app = test::init_service(
+            App::new()
+                .app_data(make_state(db))
+                .service(update_location),
+        )
+        .await;
+
+        let req = test::TestRequest::patch()
+            .uri("/volunteers/VOL-TEST0001/location")
+            .set_json(&serde_json::json!({"lat": 13.7563, "lng": 100.5018}))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["volunteer_id"], "VOL-TEST0001");
+        assert!((body["lat"].as_f64().unwrap() - 13.7563).abs() < 1e-9);
+    }
+
+    #[actix_web::test]
+    async fn get_location_not_found_returns_404() {
+        let app = test::init_service(
+            App::new()
+                .app_data(make_state(MockDb::new()))
+                .service(get_location),
+        )
+        .await;
+
+        let req = test::TestRequest::get()
+            .uri("/volunteers/VOL-NOTEXIST/location")
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[actix_web::test]
+    async fn get_location_no_gps_data_returns_404() {
+        let db = MockDb::new().with_volunteer(test_volunteer("VOL-TEST0001"));
+        let app = test::init_service(
+            App::new()
+                .app_data(make_state(db))
+                .service(get_location),
+        )
+        .await;
+
+        let req = test::TestRequest::get()
+            .uri("/volunteers/VOL-TEST0001/location")
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[actix_web::test]
+    async fn get_location_with_gps_returns_200() {
+        let mut vol = test_volunteer("VOL-TEST0001");
+        vol.last_lat = Some(13.7563);
+        vol.last_lng = Some(100.5018);
+        vol.location_updated_at = Some(Utc::now());
+
+        let db = MockDb::new().with_volunteer(vol);
+        let app = test::init_service(
+            App::new()
+                .app_data(make_state(db))
+                .service(get_location),
+        )
+        .await;
+
+        let req = test::TestRequest::get()
+            .uri("/volunteers/VOL-TEST0001/location")
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["volunteer_id"], "VOL-TEST0001");
+    }
 }

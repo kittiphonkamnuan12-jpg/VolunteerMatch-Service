@@ -10,16 +10,22 @@ use utoipa_swagger_ui::SwaggerUi;
 mod db;
 mod errors;
 mod handlers;
+mod incident_client;
 mod messaging;
 mod models;
 
-use db::Db;
-use messaging::Messenger;
+use db::{Db, DbRepository};
+use incident_client::IncidentClient;
+use messaging::{Messenger, MessengerTrait};
 
 pub struct AppState {
-    pub db: Arc<Db>,
-    pub messenger: Arc<Messenger>,
+    pub db: Arc<dyn DbRepository>,
+    pub messenger: Arc<dyn MessengerTrait>,
+    pub incident_client: Arc<IncidentClient>,
 }
+
+#[cfg(test)]
+mod test_helpers;
 
 #[derive(OpenApi)]
 #[openapi(
@@ -36,12 +42,16 @@ pub struct AppState {
         handlers::task::create_task,
         handlers::task::search_tasks,
         handlers::match_handler::match_volunteer,
+        handlers::match_handler::update_match_status,
+        handlers::volunteer::get_volunteer_profile,
     ),
     components(schemas(
         models::volunteer::RegisterVolunteerRequest,
         models::volunteer::RegisterVolunteerResponse,
         models::volunteer::UpdateLocationRequest,
         models::volunteer::LocationResponse,
+        models::volunteer::VolunteerProfile,
+        models::match_model::UpdateMatchStatusRequest,
         models::task::CreateTaskRequest,
         models::task::TaskSummary,
         models::match_model::MatchVolunteerRequest,
@@ -83,8 +93,18 @@ async fn main() -> std::io::Result<()> {
 
     let sns_client = aws_sdk_sns::Client::new(&aws_cfg);
 
-    let db = Arc::new(Db::new(pool));
-    let messenger = Arc::new(Messenger::new(sns_client));
+    let db: Arc<dyn DbRepository> = Arc::new(Db::new(pool));
+    let messenger: Arc<dyn MessengerTrait> = Arc::new(Messenger::new(sns_client));
+
+    let incident_service_url = std::env::var("INCIDENT_SERVICE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    if let Some(ref url) = incident_service_url {
+        info!("Incident Reporter Service: {}", url);
+    } else {
+        info!("INCIDENT_SERVICE_URL not set — incident validation will be skipped");
+    }
+    let incident_client = Arc::new(IncidentClient::new(incident_service_url));
 
     let host = std::env::var("HOST").unwrap_or("0.0.0.0".to_string());
     let port: u16 = std::env::var("PORT")
@@ -101,6 +121,7 @@ async fn main() -> std::io::Result<()> {
         let state = web::Data::new(AppState {
             db: Arc::clone(&db),
             messenger: Arc::clone(&messenger),
+            incident_client: Arc::clone(&incident_client),
         });
 
         App::new()
@@ -130,9 +151,11 @@ async fn main() -> std::io::Result<()> {
                     .service(handlers::volunteer::register_volunteer)
                     .service(handlers::volunteer::update_location)
                     .service(handlers::volunteer::get_location)
+                    .service(handlers::volunteer::get_volunteer_profile)
                     .service(handlers::task::create_task)
                     .service(handlers::task::search_tasks)
-                    .service(handlers::match_handler::match_volunteer),
+                    .service(handlers::match_handler::match_volunteer)
+                    .service(handlers::match_handler::update_match_status),
             )
     })
     .bind((host, port))?

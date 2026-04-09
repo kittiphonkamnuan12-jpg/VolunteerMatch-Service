@@ -1,3 +1,4 @@
+use async_trait::async_trait;
 use sqlx::PgPool;
 use chrono::{DateTime, Utc};
 
@@ -5,6 +6,46 @@ use crate::models::volunteer::Volunteer;
 use crate::models::task::Task;
 use crate::models::match_model::Match;
 use crate::errors::AppError;
+
+#[async_trait]
+pub trait DbRepository: Send + Sync {
+    async fn create_volunteer(&self, v: &Volunteer) -> Result<(), AppError>;
+    async fn get_volunteer(&self, volunteer_id: &str) -> Result<Option<Volunteer>, AppError>;
+    async fn update_volunteer_location(
+        &self,
+        volunteer_id: &str,
+        lat: f64,
+        lng: f64,
+        updated_at: DateTime<Utc>,
+    ) -> Result<(), AppError>;
+    async fn update_volunteer_availability(
+        &self,
+        volunteer_id: &str,
+        availability: &str,
+    ) -> Result<(), AppError>;
+    async fn create_task(&self, t: &Task) -> Result<(), AppError>;
+    async fn get_task(&self, task_id: &str) -> Result<Option<Task>, AppError>;
+    async fn list_tasks(
+        &self,
+        location_id: Option<&str>,
+        required_skill: Option<&str>,
+        status: &str,
+    ) -> Result<Vec<Task>, AppError>;
+    async fn increment_volunteers_matched(
+        &self,
+        task_id: &str,
+        volunteers_needed: i64,
+    ) -> Result<(), AppError>;
+    async fn create_match(&self, m: &Match) -> Result<(), AppError>;
+    async fn find_match_by_task_volunteer(
+        &self,
+        task_id: &str,
+        volunteer_id: &str,
+    ) -> Result<Option<Match>, AppError>;
+    async fn find_match_by_id(&self, match_id: &str) -> Result<Option<Match>, AppError>;
+    async fn update_match_status(&self, match_id: &str, status: &str) -> Result<(), AppError>;
+    async fn decrement_volunteers_matched(&self, task_id: &str) -> Result<(), AppError>;
+}
 
 pub struct Db {
     pub pool: PgPool,
@@ -14,18 +55,22 @@ impl Db {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
+}
 
+#[async_trait]
+impl DbRepository for Db {
     // ── Volunteer ────────────────────────────────────────────────────────────
 
-    pub async fn create_volunteer(&self, v: &Volunteer) -> Result<(), AppError> {
+    async fn create_volunteer(&self, v: &Volunteer) -> Result<(), AppError> {
         sqlx::query(
             "INSERT INTO volunteers \
-             (volunteer_id, name, phone, skills, area, availability, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+             (volunteer_id, name, phone, email, skills, area, availability, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(&v.volunteer_id)
         .bind(&v.name)
         .bind(&v.phone)
+        .bind(&v.email)
         .bind(&v.skills)
         .bind(&v.area)
         .bind(&v.availability)
@@ -36,9 +81,9 @@ impl Db {
         Ok(())
     }
 
-    pub async fn get_volunteer(&self, volunteer_id: &str) -> Result<Option<Volunteer>, AppError> {
+    async fn get_volunteer(&self, volunteer_id: &str) -> Result<Option<Volunteer>, AppError> {
         sqlx::query_as::<_, Volunteer>(
-            "SELECT volunteer_id, name, phone, skills, area, availability, \
+            "SELECT volunteer_id, name, phone, email, skills, area, availability, \
              last_lat, last_lng, location_updated_at, created_at \
              FROM volunteers WHERE volunteer_id = $1",
         )
@@ -48,7 +93,7 @@ impl Db {
         .map_err(|e| AppError::Internal(e.to_string()))
     }
 
-    pub async fn update_volunteer_location(
+    async fn update_volunteer_location(
         &self,
         volunteer_id: &str,
         lat: f64,
@@ -79,7 +124,7 @@ impl Db {
         Ok(())
     }
 
-    pub async fn update_volunteer_availability(
+    async fn update_volunteer_availability(
         &self,
         volunteer_id: &str,
         availability: &str,
@@ -95,7 +140,7 @@ impl Db {
 
     // ── Task ─────────────────────────────────────────────────────────────────
 
-    pub async fn create_task(&self, t: &Task) -> Result<(), AppError> {
+    async fn create_task(&self, t: &Task) -> Result<(), AppError> {
         sqlx::query(
             "INSERT INTO tasks \
              (task_id, incident_id, title, required_skills, location_id, \
@@ -117,7 +162,7 @@ impl Db {
         Ok(())
     }
 
-    pub async fn get_task(&self, task_id: &str) -> Result<Option<Task>, AppError> {
+    async fn get_task(&self, task_id: &str) -> Result<Option<Task>, AppError> {
         sqlx::query_as::<_, Task>(
             "SELECT task_id, incident_id, title, required_skills, location_id, \
              volunteers_needed, volunteers_matched, urgency, status, created_at \
@@ -129,7 +174,7 @@ impl Db {
         .map_err(|e| AppError::Internal(e.to_string()))
     }
 
-    pub async fn list_tasks(
+    async fn list_tasks(
         &self,
         location_id: Option<&str>,
         required_skill: Option<&str>,
@@ -189,7 +234,7 @@ impl Db {
     }
 
     /// Atomically increment volunteers_matched and update status using a transaction.
-    pub async fn increment_volunteers_matched(
+    async fn increment_volunteers_matched(
         &self,
         task_id: &str,
         volunteers_needed: i64,
@@ -237,7 +282,7 @@ impl Db {
 
     // ── Match ────────────────────────────────────────────────────────────────
 
-    pub async fn create_match(&self, m: &Match) -> Result<(), AppError> {
+    async fn create_match(&self, m: &Match) -> Result<(), AppError> {
         sqlx::query(
             "INSERT INTO matches (match_id, task_id, volunteer_id, status, matched_at) \
              VALUES ($1, $2, $3, $4, $5)",
@@ -253,7 +298,7 @@ impl Db {
         Ok(())
     }
 
-    pub async fn find_match_by_task_volunteer(
+    async fn find_match_by_task_volunteer(
         &self,
         task_id: &str,
         volunteer_id: &str,
@@ -267,5 +312,47 @@ impl Db {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))
+    }
+
+    async fn find_match_by_id(&self, match_id: &str) -> Result<Option<Match>, AppError> {
+        sqlx::query_as::<_, Match>(
+            "SELECT match_id, task_id, volunteer_id, status, matched_at \
+             FROM matches WHERE match_id = $1",
+        )
+        .bind(match_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))
+    }
+
+    async fn update_match_status(&self, match_id: &str, status: &str) -> Result<(), AppError> {
+        let rows = sqlx::query("UPDATE matches SET status = $1 WHERE match_id = $2")
+            .bind(status)
+            .bind(match_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+            .rows_affected();
+        if rows == 0 {
+            return Err(AppError::NotFound(format!("match {} not found", match_id)));
+        }
+        Ok(())
+    }
+
+    async fn decrement_volunteers_matched(&self, task_id: &str) -> Result<(), AppError> {
+        sqlx::query(
+            "UPDATE tasks SET \
+             volunteers_matched = GREATEST(volunteers_matched - 1, 0), \
+             status = CASE \
+               WHEN volunteers_matched - 1 <= 0 THEN 'open' \
+               ELSE 'partially_filled' \
+             END \
+             WHERE task_id = $1",
+        )
+        .bind(task_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(())
     }
 }
