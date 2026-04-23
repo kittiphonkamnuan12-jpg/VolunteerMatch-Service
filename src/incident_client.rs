@@ -12,6 +12,9 @@ pub struct IncidentDetail {
     pub status: String,         // REPORTED | VERIFIED | DISPATCHED | ...
     pub incident_type: String,  // FLOOD | FIRE | EARTHQUAKE
     pub address_name: Option<String>,
+    /// GPS coordinates from Incident Reporter (if available)
+    pub lat: Option<f64>,
+    pub lng: Option<f64>,
 }
 
 impl IncidentDetail {

@@ -395,7 +395,10 @@ mod tests {
 
     #[actix_web::test]
     async fn get_location_no_gps_data_returns_404() {
-        let db = MockDb::new().with_volunteer(test_volunteer("VOL-TEST0001"));
+        let mut vol = test_volunteer("VOL-TEST0001");
+        vol.last_lat = None;
+        vol.last_lng = None;
+        let db = MockDb::new().with_volunteer(vol);
         let app = test::init_service(
             App::new()
                 .app_data(make_state(db))

@@ -10,6 +10,10 @@ pub struct Task {
     pub title: String,
     pub required_skills: Vec<String>,
     pub location_id: String,
+    /// GPS latitude of task location (from Incident Reporter)
+    pub task_lat: Option<f64>,
+    /// GPS longitude of task location (from Incident Reporter)
+    pub task_lng: Option<f64>,
     pub volunteers_needed: i64,
     pub volunteers_matched: i64,
     /// low | medium | high | critical
@@ -27,6 +31,10 @@ pub struct CreateTaskRequest {
     pub required_skills: Option<Vec<String>>,
     /// ถ้าไม่ระบุจะใช้ address_name จาก incident
     pub location_id: Option<String>,
+    /// GPS latitude (ถ้าไม่ระบุจะ auto-derive จาก incident)
+    pub lat: Option<f64>,
+    /// GPS longitude (ถ้าไม่ระบุจะ auto-derive จาก incident)
+    pub lng: Option<f64>,
     pub volunteers_needed: i64,
     /// ถ้าไม่ระบุจะ auto-derive จาก incident severity
     pub urgency: Option<String>,
@@ -39,6 +47,8 @@ pub struct TaskSummary {
     pub urgency: String,
     pub required_skills: Vec<String>,
     pub location_id: String,
+    pub task_lat: Option<f64>,
+    pub task_lng: Option<f64>,
     pub volunteers_needed: i64,
     pub volunteers_matched: i64,
     pub status: String,
@@ -80,6 +90,8 @@ mod tests {
             urgency: "critical".to_string(),
             required_skills: vec!["driving".to_string()],
             location_id: "CNX".to_string(),
+            task_lat: Some(18.7883),
+            task_lng: Some(98.9853),
             volunteers_needed: 5,
             volunteers_matched: 2,
             status: "partially_filled".to_string(),

@@ -35,17 +35,21 @@ pub async fn create_task(
     }
 
     // ── ตรวจสอบ incident + auto-derive fields ────────────────────────────────
-    let (urgency, location_id, required_skills) =
+    let (urgency, location_id, required_skills, task_lat, task_lng) =
         match state.incident_client.get_incident(&req.incident_id).await? {
             Some(incident) => {
                 info!(
-                    "[TASK] incident {} — type={} severity={} status={}",
-                    incident.incident_id, incident.incident_type, incident.severity, incident.status
+                    "[TASK] incident {} — type={} severity={} status={} gps={:?},{:?}",
+                    incident.incident_id, incident.incident_type, incident.severity, incident.status,
+                    incident.lat, incident.lng
                 );
                 let urgency = req.urgency.clone().unwrap_or_else(|| incident.to_urgency());
                 let location_id = req.location_id.clone().unwrap_or_else(|| incident.to_location_id());
                 let skills = req.required_skills.clone().unwrap_or_else(|| incident.to_required_skills());
-                (urgency, location_id, skills)
+                // GPS: prefer request override, then incident coords
+                let lat = req.lat.or(incident.lat);
+                let lng = req.lng.or(incident.lng);
+                (urgency, location_id, skills, lat, lng)
             }
             None => {
                 // INCIDENT_SERVICE_URL ไม่ได้ config — ต้องส่งครบเอง
@@ -58,7 +62,7 @@ pub async fn create_task(
                 let skills = req.required_skills.clone().ok_or_else(|| {
                     AppError::BadRequest("required_skills is required when INCIDENT_SERVICE_URL is not configured".to_string())
                 })?;
-                (urgency, location_id, skills)
+                (urgency, location_id, skills, req.lat, req.lng)
             }
         };
 
@@ -79,6 +83,8 @@ pub async fn create_task(
         title: req.title,
         required_skills,
         location_id,
+        task_lat,
+        task_lng,
         volunteers_needed: req.volunteers_needed,
         volunteers_matched: 0,
         urgency,
@@ -95,6 +101,8 @@ pub async fn create_task(
         "incident_id": task.incident_id,
         "urgency": task.urgency,
         "status": task.status,
+        "task_lat": task.task_lat,
+        "task_lng": task.task_lng,
         "created_at": task.created_at,
     })))
 }
@@ -142,6 +150,8 @@ pub async fn search_tasks(
             urgency: t.urgency,
             required_skills: t.required_skills,
             location_id: t.location_id,
+            task_lat: t.task_lat,
+            task_lng: t.task_lng,
             volunteers_needed: t.volunteers_needed,
             volunteers_matched: t.volunteers_matched,
             status: t.status,

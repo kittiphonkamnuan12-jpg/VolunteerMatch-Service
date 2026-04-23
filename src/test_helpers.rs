@@ -239,8 +239,9 @@ pub fn test_volunteer(id: &str) -> Volunteer {
         skills: vec!["driving".to_string()],
         area: "BKK".to_string(),
         availability: "available".to_string(),
-        last_lat: None,
-        last_lng: None,
+        // Bangkok center GPS
+        last_lat: Some(13.7563),
+        last_lng: Some(100.5018),
         location_updated_at: None,
         created_at: Utc::now(),
     }
@@ -253,6 +254,9 @@ pub fn test_task(id: &str) -> Task {
         title: "ช่วยเหลือผู้ประสบภัย".to_string(),
         required_skills: vec!["driving".to_string()],
         location_id: "BKK".to_string(),
+        // Bangkok center GPS
+        task_lat: Some(13.7563),
+        task_lng: Some(100.5018),
         volunteers_needed: 2,
         volunteers_matched: 0,
         urgency: "high".to_string(),

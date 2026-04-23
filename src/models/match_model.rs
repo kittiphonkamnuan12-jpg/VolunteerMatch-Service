@@ -20,7 +20,7 @@ pub struct MatchVolunteerRequest {
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateMatchStatusRequest {
-    /// confirmed | declined | completed
+    /// accepted | declined | completed
     pub status: String,
 }
 

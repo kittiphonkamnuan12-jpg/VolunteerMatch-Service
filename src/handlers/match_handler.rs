@@ -4,6 +4,16 @@ use uuid::Uuid;
 use log::{info, warn};
 use std::time::Duration;
 
+/// Haversine distance in km between two GPS coordinates
+fn haversine_km(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
+    let r = 6371.0_f64;
+    let dlat = (lat2 - lat1).to_radians();
+    let dlng = (lng2 - lng1).to_radians();
+    let a = (dlat / 2.0).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlng / 2.0).sin().powi(2);
+    r * 2.0 * a.sqrt().asin()
+}
+
 use crate::AppState;
 use crate::errors::AppError;
 use crate::models::match_model::{Match, MatchResponse, MatchVolunteerRequest, UpdateMatchStatusRequest};
@@ -16,8 +26,16 @@ async fn validate_incident_active(incident_id: &str) -> Result<(), AppError> {
     if std::env::var("SKIP_INCIDENT_VALIDATION").is_ok() {
         return Ok(());
     }
-    let base_url = std::env::var("INCIDENT_SERVICE_URL")
-        .unwrap_or_else(|_| "http://incident-service".to_string());
+    let base_url = match std::env::var("INCIDENT_SERVICE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(url) => url,
+        None => {
+            warn!("[INCIDENT] INCIDENT_SERVICE_URL not configured, skipping active-check for {}", incident_id);
+            return Ok(());
+        }
+    };
     let url = format!("{}/incidents/{}", base_url, incident_id);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -159,11 +177,27 @@ pub async fn match_volunteer(
         ));
     }
 
-    // Check area match
-    if volunteer.area != task.location_id {
-        return Err(AppError::UnprocessableEntity(
-            "volunteer area does not match task location".to_string(),
-        ));
+    // Check proximity: GPS-based (Haversine) if both have coordinates, else string area fallback
+    const MAX_RADIUS_KM: f64 = 50.0;
+    match (volunteer.last_lat, volunteer.last_lng, task.task_lat, task.task_lng) {
+        (Some(vlat), Some(vlng), Some(tlat), Some(tlng)) => {
+            let dist = haversine_km(vlat, vlng, tlat, tlng);
+            if dist > MAX_RADIUS_KM {
+                return Err(AppError::UnprocessableEntity(format!(
+                    "volunteer is {:.1}km away from task location (max {}km)",
+                    dist, MAX_RADIUS_KM as i32
+                )));
+            }
+            info!("[MATCH] GPS proximity OK: {:.1}km", dist);
+        }
+        _ => {
+            // Fallback: string area match
+            if volunteer.area != task.location_id {
+                return Err(AppError::UnprocessableEntity(
+                    "volunteer area does not match task location".to_string(),
+                ));
+            }
+        }
     }
 
     // Increment volunteers_matched with optimistic locking
@@ -241,10 +275,10 @@ pub async fn update_match_status(
     let (task_id, match_id) = path.into_inner();
     let new_status = body.into_inner().status;
 
-    let valid = ["confirmed", "declined", "completed"];
+    let valid = ["accepted", "declined", "completed"];
     if !valid.contains(&new_status.as_str()) {
         return Err(AppError::BadRequest(
-            "status must be one of: confirmed, declined, completed".to_string(),
+            "status must be one of: accepted, declined, completed".to_string(),
         ));
     }
 
@@ -425,7 +459,10 @@ mod tests {
     async fn match_area_mismatch_returns_422() {
         set_skip_incident_validation();
         let mut task = test_task("TASK-00000001");
-        task.location_id = "CNX".to_string(); // vol อยู่ BKK
+        // Chiang Mai GPS (~700km from Bangkok volunteer)
+        task.task_lat = Some(18.7883);
+        task.task_lng = Some(98.9853);
+        task.location_id = "CNX".to_string();
         let db = MockDb::new()
             .with_task(task)
             .with_volunteer(test_volunteer("VOL-TEST0001"));

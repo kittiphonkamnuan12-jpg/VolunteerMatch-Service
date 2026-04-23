@@ -143,15 +143,17 @@ impl DbRepository for Db {
     async fn create_task(&self, t: &Task) -> Result<(), AppError> {
         sqlx::query(
             "INSERT INTO tasks \
-             (task_id, incident_id, title, required_skills, location_id, \
+             (task_id, incident_id, title, required_skills, location_id, task_lat, task_lng, \
               volunteers_needed, volunteers_matched, urgency, status, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, 0, $7, $8, $9)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, $10, $11)",
         )
         .bind(&t.task_id)
         .bind(&t.incident_id)
         .bind(&t.title)
         .bind(&t.required_skills)
         .bind(&t.location_id)
+        .bind(t.task_lat)
+        .bind(t.task_lng)
         .bind(t.volunteers_needed)
         .bind(&t.urgency)
         .bind(&t.status)
@@ -164,7 +166,7 @@ impl DbRepository for Db {
 
     async fn get_task(&self, task_id: &str) -> Result<Option<Task>, AppError> {
         sqlx::query_as::<_, Task>(
-            "SELECT task_id, incident_id, title, required_skills, location_id, \
+            "SELECT task_id, incident_id, title, required_skills, location_id, task_lat, task_lng, \
              volunteers_needed, volunteers_matched, urgency, status, created_at \
              FROM tasks WHERE task_id = $1",
         )
@@ -212,7 +214,7 @@ impl DbRepository for Db {
         }
 
         let sql = format!(
-            "SELECT task_id, incident_id, title, required_skills, location_id, \
+            "SELECT task_id, incident_id, title, required_skills, location_id, task_lat, task_lng, \
              volunteers_needed, volunteers_matched, urgency, status, created_at \
              FROM tasks WHERE {}",
             conditions2.join(" AND ")
