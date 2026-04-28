@@ -2,9 +2,15 @@ use actix_web::{patch, post, web, HttpResponse};
 use chrono::Utc;
 use uuid::Uuid;
 use log::{info, warn};
-use std::time::Duration;
 
-/// Haversine distance in km between two GPS coordinates
+use crate::AppState;
+use crate::errors::AppError;
+use crate::models::match_model::{Match, MatchRequest, MatchResponse, UpdateMatchStatusRequest, skills_for_incident_type};
+use crate::models::volunteer::Volunteer;
+use crate::notification_client::{NotificationPayload, RequesterNotificationPayload, Location};
+
+const MAX_RADIUS_KM: f64 = 50.0;
+
 fn haversine_km(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
     let r = 6371.0_f64;
     let dlat = (lat2 - lat1).to_radians();
@@ -14,238 +20,203 @@ fn haversine_km(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
     r * 2.0 * a.sqrt().asin()
 }
 
-use crate::AppState;
-use crate::errors::AppError;
-use crate::models::match_model::{Match, MatchResponse, MatchVolunteerRequest, UpdateMatchStatusRequest};
-
-/// Call Incident Service to verify the incident is ACTIVE.
-/// Retries up to 3 times with exponential backoff (1s, 2s, 4s).
-/// Returns Err(AppError::UnprocessableEntity) if unavailable after all retries.
-async fn validate_incident_active(incident_id: &str) -> Result<(), AppError> {
-    #[cfg(test)]
-    if std::env::var("SKIP_INCIDENT_VALIDATION").is_ok() {
-        return Ok(());
-    }
-    let base_url = match std::env::var("INCIDENT_SERVICE_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-    {
-        Some(url) => url,
-        None => {
-            warn!("[INCIDENT] INCIDENT_SERVICE_URL not configured, skipping active-check for {}", incident_id);
-            return Ok(());
-        }
-    };
-    let url = format!("{}/incidents/{}", base_url, incident_id);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
-    let mut delay_secs = 1u64;
-    for attempt in 1..=3 {
-        match client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                // Parse body and verify incident status is ACTIVE or VERIFIED
-                let body: serde_json::Value = resp
-                    .json()
-                    .await
-                    .unwrap_or(serde_json::Value::Null);
-                let status = body
-                    .get("status")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("");
-                if status == "ACTIVE" || status == "VERIFIED" {
-                    return Ok(());
-                }
-                warn!(
-                    "[INCIDENT] attempt {}: incident status is '{}', not ACTIVE/VERIFIED",
-                    attempt, status
-                );
-                return Err(AppError::UnprocessableEntity(format!(
-                    "incident is not active (status={})",
-                    status
-                )));
-            }
-            Ok(resp) => {
-                warn!(
-                    "[INCIDENT] attempt {}: received non-2xx status {}",
-                    attempt,
-                    resp.status()
-                );
-            }
-            Err(e) => {
-                warn!("[INCIDENT] attempt {}: request error: {}", attempt, e);
-            }
-        }
-        if attempt < 3 {
-            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
-            delay_secs *= 2;
-        }
-    }
-
-    Err(AppError::UnprocessableEntity(
-        "incident service unavailable".to_string(),
-    ))
+/// เลือก volunteer ที่ใกล้ task ที่สุด (ภายใน MAX_RADIUS_KM) โดยใช้ GPS เท่านั้น
+/// ถ้า task หรือ volunteer ไม่มี GPS จะข้ามคนนั้น
+fn pick_volunteer<'a>(
+    candidates: &'a [Volunteer],
+    task_lat: Option<f64>,
+    task_lng: Option<f64>,
+) -> Option<&'a Volunteer> {
+    let (tlat, tlng) = (task_lat?, task_lng?);
+    candidates
+        .iter()
+        .filter_map(|v| {
+            let (vlat, vlng) = (v.last_lat?, v.last_lng?);
+            let dist = haversine_km(vlat, vlng, tlat, tlng);
+            if dist <= MAX_RADIUS_KM { Some((v, dist)) } else { None }
+        })
+        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+        .map(|(v, _)| v)
 }
 
 #[utoipa::path(
     post,
-    path = "/v1/tasks/{task_id}/match",
+    path = "/v1/tasks/{request_id}/match",
     params(
-        ("task_id" = String, Path, description = "Task ID")
+        ("request_id" = String, Path, description = "Request ID จาก Task Service")
     ),
-    request_body = MatchVolunteerRequest,
+    request_body = MatchRequest,
     responses(
         (status = 201, description = "Match created", body = MatchResponse),
         (status = 200, description = "Match already exists (idempotent)", body = MatchResponse),
-        (status = 404, description = "Task not found"),
-        (status = 422, description = "Volunteer not available or skills do not match")
+        (status = 422, description = "ไม่มี volunteer ที่เหมาะสม")
     ),
     tag = "Matches"
 )]
-#[post("/tasks/{task_id}/match")]
+#[post("/tasks/{request_id}/match")]
 pub async fn match_volunteer(
     state: web::Data<AppState>,
     path: web::Path<String>,
-    body: web::Json<MatchVolunteerRequest>,
+    body: web::Json<MatchRequest>,
 ) -> Result<HttpResponse, AppError> {
-    let task_id = path.into_inner();
+    let request_id = path.into_inner();
     let req = body.into_inner();
 
-    if req.volunteer_id.trim().is_empty() {
-        return Err(AppError::BadRequest("volunteer_id is required".to_string()));
+    // Validate
+    if req.incident_type.trim().is_empty() {
+        return Err(AppError::BadRequest("incident_type is required".to_string()));
     }
-
-    // Load task
-    let task = state
-        .db
-        .get_task(&task_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("task {} not found", task_id)))?;
-
-    // Validate incident is ACTIVE/VERIFIED via Incident Service
-    validate_incident_active(&task.incident_id).await?;
-
-    // Task must be open or partially_filled
-    if task.status != "open" && task.status != "partially_filled" {
+    if req.volunteers_needed <= 0 {
         return Err(AppError::UnprocessableEntity(
-            "task is not accepting volunteers".to_string(),
+            "task is not accepting volunteers (volunteers_needed <= 0)".to_string(),
         ));
     }
 
-    // Idempotency check — before availability check
-    if let Some(existing) = state
+    // Derive required_skills จาก incident_type
+    let required_skills = skills_for_incident_type(&req.incident_type);
+
+    info!(
+        "[MATCH] request_id={} incident_id={:?} incident_type={} → required_skills={:?}",
+        request_id, req.incident_id, req.incident_type, required_skills
+    );
+
+    // ค้นหา volunteer ที่ available และ skills ตรง
+    let candidates = state
         .db
-        .find_match_by_task_volunteer(&task_id, &req.volunteer_id)
-        .await?
-    {
-        info!(
-            "[MATCH] duplicate match request, returning existing: {}",
-            existing.match_id
-        );
-        return Ok(HttpResponse::Ok().json(MatchResponse {
-            match_id: existing.match_id,
-            status: existing.status,
-            matched_at: existing.matched_at,
-            note: Some("match already exists".to_string()),
-        }));
-    }
-
-    // Load volunteer
-    let volunteer = state
-        .db
-        .get_volunteer(&req.volunteer_id)
-        .await?
-        .ok_or_else(|| AppError::UnprocessableEntity("volunteer not found".to_string()))?;
-
-    // Check availability
-    if volunteer.availability != "available" {
-        return Err(AppError::UnprocessableEntity(
-            "volunteer is not available or skills do not match".to_string(),
-        ));
-    }
-
-    // Check skills match
-    let has_skill = task
-        .required_skills
-        .iter()
-        .all(|s| volunteer.skills.contains(s));
-    if !has_skill {
-        return Err(AppError::UnprocessableEntity(
-            "volunteer is not available or skills do not match".to_string(),
-        ));
-    }
-
-    // Check proximity: GPS-based (Haversine) if both have coordinates, else string area fallback
-    const MAX_RADIUS_KM: f64 = 50.0;
-    match (volunteer.last_lat, volunteer.last_lng, task.task_lat, task.task_lng) {
-        (Some(vlat), Some(vlng), Some(tlat), Some(tlng)) => {
-            let dist = haversine_km(vlat, vlng, tlat, tlng);
-            if dist > MAX_RADIUS_KM {
-                return Err(AppError::UnprocessableEntity(format!(
-                    "volunteer is {:.1}km away from task location (max {}km)",
-                    dist, MAX_RADIUS_KM as i32
-                )));
-            }
-            info!("[MATCH] GPS proximity OK: {:.1}km", dist);
-        }
-        _ => {
-            // Fallback: string area match
-            if volunteer.area != task.location_id {
-                return Err(AppError::UnprocessableEntity(
-                    "volunteer area does not match task location".to_string(),
-                ));
-            }
-        }
-    }
-
-    // Increment volunteers_matched with optimistic locking
-    state
-        .db
-        .increment_volunteers_matched(&task_id, task.volunteers_needed)
+        .list_available_volunteers(&required_skills)
         .await?;
+
+    if candidates.is_empty() {
+        return Err(AppError::UnprocessableEntity(format!(
+            "no available volunteers with skills {:?} for incident_type={}",
+            required_skills, req.incident_type
+        )));
+    }
+
+    // Idempotency check
+    for v in &candidates {
+        if let Some(m) = state
+            .db
+            .find_match_by_task_volunteer(&request_id, &v.volunteer_id)
+            .await?
+        {
+            info!("[MATCH] duplicate request, returning existing: {}", m.match_id);
+            return Ok(HttpResponse::Ok().json(MatchResponse {
+                match_id: m.match_id,
+                volunteer_id: m.volunteer_id,
+                required_skills,
+                status: m.status,
+                matched_at: m.matched_at,
+                note: Some("match already exists".to_string()),
+            }));
+        }
+    }
+
+    // เลือก volunteer ที่เหมาะสมที่สุด (ใกล้สุด)
+    let volunteer = pick_volunteer(&candidates, req.task_lat, req.task_lng)
+        .ok_or_else(|| AppError::UnprocessableEntity(
+            "no available volunteers within GPS range (50km) or GPS coordinates missing".to_string(),
+        ))?;
 
     // Create match record
     let now = Utc::now();
     let new_match = Match {
         match_id: format!("MATCH-{}", &Uuid::new_v4().to_string()[..8].to_uppercase()),
-        task_id: task_id.clone(),
-        volunteer_id: req.volunteer_id.clone(),
+        request_id: request_id.clone(),
+        volunteer_id: volunteer.volunteer_id.clone(),
         status: "pending".to_string(),
         matched_at: now,
+        incident_id: req.incident_id.clone(),
+        requester_email: req.requester_email.clone(),
+        requester_phone: req.requester_phone.clone(),
     };
 
     state.db.create_match(&new_match).await?;
+    state.db.update_volunteer_availability(&volunteer.volunteer_id, "busy").await?;
 
-    // Mark volunteer as busy
-    state
-        .db
-        .update_volunteer_availability(&req.volunteer_id, "busy")
-        .await?;
-
-    // Publish async match.status_changed event
+    // Publish SNS event (async)
     let messenger = state.messenger.clone();
     let mid = new_match.match_id.clone();
-    let tid = task_id.clone();
-    let vid = req.volunteer_id.clone();
+    let tid = request_id.clone();
+    let vid = volunteer.volunteer_id.clone();
+    let iid = req.incident_id.clone();
     tokio::spawn(async move {
-        if let Err(e) = messenger
-            .publish_match_status_changed(&mid, &tid, &vid, "pending")
-            .await
-        {
-            log::error!("async publish match.status_changed failed: {}", e);
+        if let Err(e) = messenger.publish_match_status_changed(&mid, &tid, &vid, iid.as_deref(), "pending").await {
+            log::error!("SNS publish failed: {}", e);
         }
     });
 
+    // Send RightCall notification (async)
+    if let Some(ref email) = volunteer.email {
+        let notification_client = state.notification_client.clone();
+        let (lat, lng) = match (req.task_lat, req.task_lng) {
+            (Some(tlat), Some(tlng)) => (tlat, tlng),
+            _ => match (volunteer.last_lat, volunteer.last_lng) {
+                (Some(vlat), Some(vlng)) => (vlat, vlng),
+                _ => (13.7563, 100.5018),
+            }
+        };
+        let payload = NotificationPayload {
+            request_id: request_id.clone(),
+            match_id: new_match.match_id.clone(),
+            volunteer_id: volunteer.volunteer_id.clone(),
+            name: volunteer.name.clone(),
+            email: email.clone(),
+            location: Location { lat, lng },
+            incident_type: req.incident_type.clone(),
+            incident_id: req.incident_id.clone(),
+            required_skills: required_skills.clone(),
+            description: req.description.clone(),
+        };
+        tokio::spawn(async move {
+            if let Err(e) = notification_client.send_volunteer_match_notification(&payload).await {
+                log::error!("RightCall notification failed: {}", e);
+            }
+        });
+    } else {
+        warn!("[MATCH] volunteer {} has no email, skipping volunteer notification", volunteer.volunteer_id);
+    }
+
+    // Send RightCall notification to requester (async)
+    if let Some(ref requester_email) = req.requester_email {
+        let notification_client = state.notification_client.clone();
+        let (lat, lng) = match (req.task_lat, req.task_lng) {
+            (Some(tlat), Some(tlng)) => (tlat, tlng),
+            _ => match (volunteer.last_lat, volunteer.last_lng) {
+                (Some(vlat), Some(vlng)) => (vlat, vlng),
+                _ => (13.7563, 100.5018),
+            }
+        };
+        let payload = RequesterNotificationPayload {
+            request_id: request_id.clone(),
+            match_id: new_match.match_id.clone(),
+            incident_id: req.incident_id.clone(),
+            email: requester_email.clone(),
+            phone: req.requester_phone.clone(),
+            volunteer_name: volunteer.name.clone(),
+            volunteer_id: volunteer.volunteer_id.clone(),
+            status: "pending".to_string(),
+            location: Location { lat, lng },
+        };
+        tokio::spawn(async move {
+            if let Err(e) = notification_client.send_requester_notification(&payload).await {
+                log::error!("RightCall requester notification failed: {}", e);
+            }
+        });
+    } else {
+        warn!("[MATCH] no requester_email, skipping requester notification");
+    }
+
     info!(
-        "[MATCH] created: {} (volunteer={} task={})",
-        new_match.match_id, req.volunteer_id, task_id
+        "[MATCH] created: {} volunteer={} task={} skills={:?}",
+        new_match.match_id, volunteer.volunteer_id, request_id, required_skills
     );
 
     Ok(HttpResponse::Created().json(MatchResponse {
         match_id: new_match.match_id,
-        status: new_match.status,
+        volunteer_id: volunteer.volunteer_id.clone(),
+        required_skills,
+        status: "pending".to_string(),
         matched_at: now,
         note: None,
     }))
@@ -253,9 +224,9 @@ pub async fn match_volunteer(
 
 #[utoipa::path(
     patch,
-    path = "/v1/tasks/{task_id}/matches/{match_id}/status",
+    path = "/v1/tasks/{request_id}/matches/{match_id}/status",
     params(
-        ("task_id" = String, Path, description = "Task ID"),
+        ("request_id" = String, Path, description = "Request ID"),
         ("match_id" = String, Path, description = "Match ID"),
     ),
     request_body = UpdateMatchStatusRequest,
@@ -266,13 +237,13 @@ pub async fn match_volunteer(
     ),
     tag = "Matches"
 )]
-#[patch("/tasks/{task_id}/matches/{match_id}/status")]
+#[patch("/tasks/{request_id}/matches/{match_id}/status")]
 pub async fn update_match_status(
     state: web::Data<AppState>,
     path: web::Path<(String, String)>,
     body: web::Json<UpdateMatchStatusRequest>,
 ) -> Result<HttpResponse, AppError> {
-    let (task_id, match_id) = path.into_inner();
+    let (request_id, match_id) = path.into_inner();
     let new_status = body.into_inner().status;
 
     let valid = ["accepted", "declined", "completed"];
@@ -288,13 +259,12 @@ pub async fn update_match_status(
         .await?
         .ok_or_else(|| AppError::NotFound(format!("match {} not found", match_id)))?;
 
-    if existing.task_id != task_id {
-        return Err(AppError::NotFound(format!("match {} not found for task {}", match_id, task_id)));
+    if existing.request_id != request_id {
+        return Err(AppError::NotFound(format!("match {} not found for request {}", match_id, request_id)));
     }
 
-    // ห้าม transition ที่ไม่สมเหตุสมผล
-    match (existing.status.as_str(), new_status.as_str()) {
-        ("completed" | "declined", _) => {
+    match existing.status.as_str() {
+        "completed" | "declined" => {
             return Err(AppError::BadRequest(format!(
                 "cannot change status from {} to {}",
                 existing.status, new_status
@@ -305,37 +275,58 @@ pub async fn update_match_status(
 
     state.db.update_match_status(&match_id, &new_status).await?;
 
-    // คืน volunteer เป็น available เมื่อ declined หรือ completed
     if new_status == "declined" || new_status == "completed" {
-        state
-            .db
-            .update_volunteer_availability(&existing.volunteer_id, "available")
-            .await?;
-
-        if new_status == "declined" {
-            state.db.decrement_volunteers_matched(&task_id).await?;
-        }
+        state.db.update_volunteer_availability(&existing.volunteer_id, "available").await?;
     }
 
-    // Publish async event
     let messenger = state.messenger.clone();
     let mid = match_id.clone();
-    let tid = task_id.clone();
+    let tid = request_id.clone();
     let vid = existing.volunteer_id.clone();
-    let status_clone = new_status.clone();
+    let iid = existing.incident_id.clone();
+    let sc = new_status.clone();
     tokio::spawn(async move {
-        if let Err(e) = messenger
-            .publish_match_status_changed(&mid, &tid, &vid, &status_clone)
-            .await
-        {
-            log::error!("async publish match.status_changed failed: {}", e);
+        if let Err(e) = messenger.publish_match_status_changed(&mid, &tid, &vid, iid.as_deref(), &sc).await {
+            log::error!("SNS publish failed: {}", e);
         }
     });
 
-    info!("[MATCH] {} status updated to {}", match_id, new_status);
+    // Notify requester when volunteer accepted or completed
+    if new_status == "accepted" || new_status == "completed" {
+        if let Some(ref requester_email) = existing.requester_email {
+            let notification_client = state.notification_client.clone();
+            // Look up volunteer for name
+            if let Ok(Some(vol)) = state.db.get_volunteer(&existing.volunteer_id).await {
+                let (lat, lng) = match (vol.last_lat, vol.last_lng) {
+                    (Some(vlat), Some(vlng)) => (vlat, vlng),
+                    _ => (13.7563, 100.5018),
+                };
+                let payload = RequesterNotificationPayload {
+                    request_id: request_id.clone(),
+                    match_id: match_id.clone(),
+                    incident_id: existing.incident_id.clone(),
+                    email: requester_email.clone(),
+                    phone: existing.requester_phone.clone(),
+                    volunteer_name: vol.name.clone(),
+                    volunteer_id: vol.volunteer_id.clone(),
+                    status: new_status.clone(),
+                    location: Location { lat, lng },
+                };
+                tokio::spawn(async move {
+                    if let Err(e) = notification_client.send_requester_notification(&payload).await {
+                        log::error!("RightCall requester notification failed: {}", e);
+                    }
+                });
+            }
+        }
+    }
+
+    info!("[MATCH] {} status → {}", match_id, new_status);
 
     Ok(HttpResponse::Ok().json(MatchResponse {
         match_id,
+        volunteer_id: existing.volunteer_id,
+        required_skills: vec![],  // ไม่เก็บ skills ใน match record
         status: new_status,
         matched_at: existing.matched_at,
         note: None,
@@ -348,188 +339,201 @@ mod tests {
     use actix_web::{http::StatusCode, test, App};
     use chrono::Utc;
     use crate::models::match_model::Match;
-    use crate::test_helpers::{make_state, test_task, test_volunteer, MockDb};
+    use crate::test_helpers::{make_state, test_volunteer, MockDb};
 
-    fn set_skip_incident_validation() {
-        std::env::set_var("SKIP_INCIDENT_VALIDATION", "1");
+    fn match_request() -> serde_json::Value {
+        serde_json::json!({
+            "request_id": "REQ-00000001",
+            "incident_id": "INC-001",
+            "incident_type": "FLOOD",
+            "task_lat": 13.7563,
+            "task_lng": 100.5018,
+            "volunteers_needed": 2
+        })
     }
 
     #[actix_web::test]
-    async fn match_empty_volunteer_id_returns_400() {
-        let db = MockDb::new().with_task(test_task("TASK-00000001"));
+    async fn match_empty_incident_type_returns_400() {
         let app = test::init_service(
             App::new()
-                .app_data(make_state(db))
+                .app_data(make_state(MockDb::new()))
                 .service(match_volunteer),
-        )
-        .await;
+        ).await;
 
         let req = test::TestRequest::post()
-            .uri("/tasks/TASK-00000001/match")
-            .set_json(&serde_json::json!({"volunteer_id": "   "}))
+            .uri("/tasks/REQ-00000001/match")
+            .set_json(&serde_json::json!({
+                "request_id": "REQ-00000001",
+                "incident_id": "INC-001",
+                "incident_type": "",
+                "volunteers_needed": 2
+            }))
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[actix_web::test]
-    async fn match_task_not_found_returns_404() {
-        set_skip_incident_validation();
+    async fn match_zero_volunteers_needed_returns_422() {
         let app = test::init_service(
             App::new()
                 .app_data(make_state(MockDb::new()))
                 .service(match_volunteer),
-        )
-        .await;
+        ).await;
 
         let req = test::TestRequest::post()
-            .uri("/tasks/TASK-NOTEXIST/match")
-            .set_json(&serde_json::json!({"volunteer_id": "VOL-TEST0001"}))
-            .to_request();
-        let resp = test::call_service(&app, req).await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[actix_web::test]
-    async fn match_volunteer_not_found_returns_422() {
-        set_skip_incident_validation();
-        let db = MockDb::new().with_task(test_task("TASK-00000001"));
-        let app = test::init_service(
-            App::new()
-                .app_data(make_state(db))
-                .service(match_volunteer),
-        )
-        .await;
-
-        let req = test::TestRequest::post()
-            .uri("/tasks/TASK-00000001/match")
-            .set_json(&serde_json::json!({"volunteer_id": "VOL-NOTEXIST"}))
+            .uri("/tasks/REQ-00000001/match")
+            .set_json(&serde_json::json!({
+                "request_id": "REQ-00000001",
+                "incident_id": "INC-001",
+                "incident_type": "FLOOD",
+                "volunteers_needed": 0
+            }))
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[actix_web::test]
-    async fn match_volunteer_not_available_returns_422() {
-        set_skip_incident_validation();
+    async fn match_no_volunteers_returns_422() {
+        let app = test::init_service(
+            App::new()
+                .app_data(make_state(MockDb::new()))
+                .service(match_volunteer),
+        ).await;
+
+        let req = test::TestRequest::post()
+            .uri("/tasks/REQ-00000001/match")
+            .set_json(&match_request())
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[actix_web::test]
+    async fn match_flood_derives_boat_rescue_skills() {
+        // volunteer มี ["boat", "rescue"] ตรงกับ FLOOD
         let mut vol = test_volunteer("VOL-TEST0001");
-        vol.availability = "busy".to_string();
-        let db = MockDb::new()
-            .with_task(test_task("TASK-00000001"))
-            .with_volunteer(vol);
+        vol.skills = vec!["boat".to_string(), "rescue".to_string()];
+        let db = MockDb::new().with_volunteer(vol);
         let app = test::init_service(
             App::new()
                 .app_data(make_state(db))
                 .service(match_volunteer),
-        )
-        .await;
+        ).await;
 
         let req = test::TestRequest::post()
-            .uri("/tasks/TASK-00000001/match")
-            .set_json(&serde_json::json!({"volunteer_id": "VOL-TEST0001"}))
-            .to_request();
-        let resp = test::call_service(&app, req).await;
-        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    }
-
-    #[actix_web::test]
-    async fn match_skills_mismatch_returns_422() {
-        set_skip_incident_validation();
-        let mut task = test_task("TASK-00000001");
-        task.required_skills = vec!["boat".to_string()]; // vol มีแค่ "driving"
-        let db = MockDb::new()
-            .with_task(task)
-            .with_volunteer(test_volunteer("VOL-TEST0001"));
-        let app = test::init_service(
-            App::new()
-                .app_data(make_state(db))
-                .service(match_volunteer),
-        )
-        .await;
-
-        let req = test::TestRequest::post()
-            .uri("/tasks/TASK-00000001/match")
-            .set_json(&serde_json::json!({"volunteer_id": "VOL-TEST0001"}))
-            .to_request();
-        let resp = test::call_service(&app, req).await;
-        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    }
-
-    #[actix_web::test]
-    async fn match_area_mismatch_returns_422() {
-        set_skip_incident_validation();
-        let mut task = test_task("TASK-00000001");
-        // Chiang Mai GPS (~700km from Bangkok volunteer)
-        task.task_lat = Some(18.7883);
-        task.task_lng = Some(98.9853);
-        task.location_id = "CNX".to_string();
-        let db = MockDb::new()
-            .with_task(task)
-            .with_volunteer(test_volunteer("VOL-TEST0001"));
-        let app = test::init_service(
-            App::new()
-                .app_data(make_state(db))
-                .service(match_volunteer),
-        )
-        .await;
-
-        let req = test::TestRequest::post()
-            .uri("/tasks/TASK-00000001/match")
-            .set_json(&serde_json::json!({"volunteer_id": "VOL-TEST0001"}))
-            .to_request();
-        let resp = test::call_service(&app, req).await;
-        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    }
-
-    #[actix_web::test]
-    async fn match_valid_returns_201_with_match_id() {
-        set_skip_incident_validation();
-        let db = MockDb::new()
-            .with_task(test_task("TASK-00000001"))
-            .with_volunteer(test_volunteer("VOL-TEST0001"));
-        let app = test::init_service(
-            App::new()
-                .app_data(make_state(db))
-                .service(match_volunteer),
-        )
-        .await;
-
-        let req = test::TestRequest::post()
-            .uri("/tasks/TASK-00000001/match")
-            .set_json(&serde_json::json!({"volunteer_id": "VOL-TEST0001"}))
+            .uri("/tasks/REQ-00000001/match")
+            .set_json(&match_request())
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
 
         let body: serde_json::Value = test::read_body_json(resp).await;
-        assert!(body["match_id"].as_str().unwrap().starts_with("MATCH-"));
-        assert_eq!(body["status"], "pending");
+        assert_eq!(body["volunteer_id"], "VOL-TEST0001");
+        let skills = body["required_skills"].as_array().unwrap();
+        assert!(skills.iter().any(|s| s == "boat"));
+        assert!(skills.iter().any(|s| s == "rescue"));
     }
 
     #[actix_web::test]
-    async fn match_idempotent_second_call_returns_200_with_note() {
-        set_skip_incident_validation();
-        let existing_match = Match {
-            match_id: "MATCH-ABCD1234".to_string(),
-            task_id: "TASK-00000001".to_string(),
-            volunteer_id: "VOL-TEST0001".to_string(),
-            status: "pending".to_string(),
-            matched_at: Utc::now(),
-        };
-        let db = MockDb::new()
-            .with_task(test_task("TASK-00000001"))
-            .with_volunteer(test_volunteer("VOL-TEST0001"))
-            .with_match(existing_match);
+    async fn match_volunteer_missing_skill_returns_422() {
+        // volunteer มีแค่ "driving" แต่ FLOOD ต้องการ "boat", "rescue"
+        let db = MockDb::new().with_volunteer(test_volunteer("VOL-TEST0001"));
         let app = test::init_service(
             App::new()
                 .app_data(make_state(db))
                 .service(match_volunteer),
-        )
-        .await;
+        ).await;
 
         let req = test::TestRequest::post()
-            .uri("/tasks/TASK-00000001/match")
-            .set_json(&serde_json::json!({"volunteer_id": "VOL-TEST0001"}))
+            .uri("/tasks/REQ-00000001/match")
+            .set_json(&match_request())
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[actix_web::test]
+    async fn match_gps_too_far_returns_422() {
+        let mut vol = test_volunteer("VOL-TEST0001");
+        vol.skills = vec!["boat".to_string(), "rescue".to_string()];
+        let db = MockDb::new().with_volunteer(vol);
+        let app = test::init_service(
+            App::new()
+                .app_data(make_state(db))
+                .service(match_volunteer),
+        ).await;
+
+        let req = test::TestRequest::post()
+            .uri("/tasks/REQ-00000001/match")
+            .set_json(&serde_json::json!({
+                "request_id": "REQ-00000001",
+                "incident_id": "INC-001",
+                "incident_type": "FLOOD",
+                "task_lat": 18.7883,  // Chiang Mai ~700km
+                "task_lng": 98.9853,
+                "volunteers_needed": 2
+            }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[actix_web::test]
+    async fn match_picks_nearest_volunteer() {
+        let mut vol_near = test_volunteer("VOL-NEAR0001");
+        vol_near.skills = vec!["boat".to_string(), "rescue".to_string()];
+        vol_near.last_lat = Some(13.7563);
+        vol_near.last_lng = Some(100.5018); // Bangkok ~0km
+
+        let mut vol_far = test_volunteer("VOL-FAR00002");
+        vol_far.skills = vec!["boat".to_string(), "rescue".to_string()];
+        vol_far.last_lat = Some(13.8199);
+        vol_far.last_lng = Some(100.0632); // Nakhon Pathom ~45km
+
+        let db = MockDb::new().with_volunteer(vol_far).with_volunteer(vol_near);
+        let app = test::init_service(
+            App::new()
+                .app_data(make_state(db))
+                .service(match_volunteer),
+        ).await;
+
+        let req = test::TestRequest::post()
+            .uri("/tasks/REQ-00000001/match")
+            .set_json(&match_request())
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["volunteer_id"], "VOL-NEAR0001");
+    }
+
+    #[actix_web::test]
+    async fn match_idempotent_returns_200_with_note() {
+        let mut vol = test_volunteer("VOL-TEST0001");
+        vol.skills = vec!["boat".to_string(), "rescue".to_string()];
+        let existing = Match {
+            match_id: "MATCH-ABCD1234".to_string(),
+            request_id: "REQ-00000001".to_string(),
+            volunteer_id: "VOL-TEST0001".to_string(),
+            status: "pending".to_string(),
+            matched_at: Utc::now(),
+            incident_id: None,
+            requester_email: None,
+            requester_phone: None,
+        };
+        let db = MockDb::new().with_volunteer(vol).with_match(existing);
+        let app = test::init_service(
+            App::new()
+                .app_data(make_state(db))
+                .service(match_volunteer),
+        ).await;
+
+        let req = test::TestRequest::post()
+            .uri("/tasks/REQ-00000001/match")
+            .set_json(&match_request())
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), StatusCode::OK);

@@ -3,8 +3,8 @@ FROM rust:1.91-slim AS builder
 
 WORKDIR /app
 
-# Install build deps (openssl for aws-sdk TLS)
-RUN apt-get update && apt-get install -y pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+# Install build deps (openssl for aws-sdk TLS, curl for Swagger UI)
+RUN apt-get update && apt-get install -y pkg-config libssl-dev curl && rm -rf /var/lib/apt/lists/*
 
 # Cache dependencies — copy manifests first
 COPY Cargo.toml Cargo.lock ./

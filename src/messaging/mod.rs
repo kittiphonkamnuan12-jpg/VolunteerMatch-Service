@@ -19,8 +19,9 @@ pub trait MessengerTrait: Send + Sync {
     async fn publish_match_status_changed(
         &self,
         match_id: &str,
-        task_id: &str,
+        request_id: &str,
         volunteer_id: &str,
+        incident_id: Option<&str>,
         status: &str,
     ) -> Result<(), AppError>;
 }
@@ -101,8 +102,9 @@ impl MessengerTrait for Messenger {
     async fn publish_match_status_changed(
         &self,
         match_id: &str,
-        task_id: &str,
+        request_id: &str,
         volunteer_id: &str,
+        incident_id: Option<&str>,
         status: &str,
     ) -> Result<(), AppError> {
         let message_id = Uuid::new_v4().to_string();
@@ -112,8 +114,9 @@ impl MessengerTrait for Messenger {
             "schemaVersion": "v1",
             "event": "match.status_changed",
             "match_id": match_id,
-            "task_id": task_id,
+            "request_id": request_id,
             "volunteer_id": volunteer_id,
+            "incident_id": incident_id,
             "status": status,
             "timestamp": now,
         });
@@ -127,8 +130,8 @@ impl MessengerTrait for Messenger {
 
         if self.match_topic_arn.is_empty() {
             info!(
-                "[MOCK SNS] match.status_changed | match_id={} status={}",
-                match_id, status
+                "[MOCK SNS] match.status_changed | match_id={} request_id={} incident_id={:?} status={}",
+                match_id, request_id, incident_id, status
             );
             return Ok(());
         }

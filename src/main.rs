@@ -1,4 +1,5 @@
 use actix_web::{middleware, web, App, HttpServer};
+use actix_cors::Cors;
 use aws_config::BehaviorVersion;
 use sqlx::postgres::PgPoolOptions;
 use std::sync::Arc;
@@ -10,18 +11,18 @@ use utoipa_swagger_ui::SwaggerUi;
 mod db;
 mod errors;
 mod handlers;
-mod incident_client;
 mod messaging;
 mod models;
+mod notification_client;
 
 use db::{Db, DbRepository};
-use incident_client::IncidentClient;
 use messaging::{Messenger, MessengerTrait};
+use notification_client::NotificationClient;
 
 pub struct AppState {
     pub db: Arc<dyn DbRepository>,
     pub messenger: Arc<dyn MessengerTrait>,
-    pub incident_client: Arc<IncidentClient>,
+    pub notification_client: Arc<NotificationClient>,
 }
 
 #[cfg(test)]
@@ -39,11 +40,9 @@ mod test_helpers;
         handlers::volunteer::register_volunteer,
         handlers::volunteer::update_location,
         handlers::volunteer::get_location,
-        handlers::task::create_task,
-        handlers::task::search_tasks,
+        handlers::volunteer::get_volunteer_profile,
         handlers::match_handler::match_volunteer,
         handlers::match_handler::update_match_status,
-        handlers::volunteer::get_volunteer_profile,
     ),
     components(schemas(
         models::volunteer::RegisterVolunteerRequest,
@@ -51,16 +50,14 @@ mod test_helpers;
         models::volunteer::UpdateLocationRequest,
         models::volunteer::LocationResponse,
         models::volunteer::VolunteerProfile,
-        models::match_model::UpdateMatchStatusRequest,
-        models::task::CreateTaskRequest,
-        models::task::TaskSummary,
-        models::match_model::MatchVolunteerRequest,
+        models::match_model::MatchRequest,
         models::match_model::MatchResponse,
+        models::match_model::UpdateMatchStatusRequest,
+
     )),
     tags(
         (name = "Health", description = "Health check"),
         (name = "Volunteers", description = "ลงทะเบียนและติดตาม GPS อาสาสมัคร"),
-        (name = "Tasks", description = "สร้างและค้นหางาน"),
         (name = "Matches", description = "จับคู่อาสากับงาน"),
     )
 )]
@@ -96,15 +93,15 @@ async fn main() -> std::io::Result<()> {
     let db: Arc<dyn DbRepository> = Arc::new(Db::new(pool));
     let messenger: Arc<dyn MessengerTrait> = Arc::new(Messenger::new(sns_client));
 
-    let incident_service_url = std::env::var("INCIDENT_SERVICE_URL")
+    let notification_service_url = std::env::var("NOTIFICATION_SERVICE_URL")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    if let Some(ref url) = incident_service_url {
-        info!("Incident Reporter Service: {}", url);
+    if let Some(ref url) = notification_service_url {
+        info!("RightCall Notification Service: {}", url);
     } else {
-        info!("INCIDENT_SERVICE_URL not set — incident validation will be skipped");
+        info!("NOTIFICATION_SERVICE_URL not set — using default RightCall Service URL");
     }
-    let incident_client = Arc::new(IncidentClient::new(incident_service_url));
+    let notification_client = Arc::new(NotificationClient::new(notification_service_url));
 
     let host = std::env::var("HOST").unwrap_or("0.0.0.0".to_string());
     let port: u16 = std::env::var("PORT")
@@ -121,7 +118,7 @@ async fn main() -> std::io::Result<()> {
         let state = web::Data::new(AppState {
             db: Arc::clone(&db),
             messenger: Arc::clone(&messenger),
-            incident_client: Arc::clone(&incident_client),
+            notification_client: Arc::clone(&notification_client),
         });
 
         App::new()
@@ -138,6 +135,13 @@ async fn main() -> std::io::Result<()> {
                         .into()
                     }),
             )
+            .wrap(
+                Cors::default()
+                    .allow_any_origin()
+                    .allow_any_method()
+                    .allow_any_header()
+                    .expose_any_header()
+            )
             .wrap(middleware::Logger::default())
             // Swagger UI
             .service(
@@ -152,8 +156,6 @@ async fn main() -> std::io::Result<()> {
                     .service(handlers::volunteer::update_location)
                     .service(handlers::volunteer::get_location)
                     .service(handlers::volunteer::get_volunteer_profile)
-                    .service(handlers::task::create_task)
-                    .service(handlers::task::search_tasks)
                     .service(handlers::match_handler::match_volunteer)
                     .service(handlers::match_handler::update_match_status),
             )
