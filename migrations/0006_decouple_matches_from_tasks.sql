@@ -12,6 +12,7 @@ CREATE TABLE matches (
     status           TEXT NOT NULL DEFAULT 'pending',
     matched_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     incident_id      TEXT,
+    incident_type    TEXT,
     requester_email  TEXT,
     requester_phone  TEXT,
     UNIQUE (request_id, volunteer_id)

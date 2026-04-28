@@ -27,6 +27,12 @@ pub trait DbRepository: Send + Sync {
         &self,
         required_skills: &[String],
     ) -> Result<Vec<Volunteer>, AppError>;
+    /// เหมือน list_available_volunteers แต่ exclude volunteer_id ที่ระบุ (เช่น คนที่ decline แล้ว)
+    async fn list_available_volunteers_excluding(
+        &self,
+        required_skills: &[String],
+        exclude_ids: &[String],
+    ) -> Result<Vec<Volunteer>, AppError>;
     async fn create_match(&self, m: &Match) -> Result<(), AppError>;
     async fn find_match_by_task_volunteer(
         &self,
@@ -35,6 +41,8 @@ pub trait DbRepository: Send + Sync {
     ) -> Result<Option<Match>, AppError>;
     async fn find_match_by_id(&self, match_id: &str) -> Result<Option<Match>, AppError>;
     async fn update_match_status(&self, match_id: &str, status: &str) -> Result<(), AppError>;
+    /// ดึง volunteer_id ทั้งหมดที่ declined สำหรับ request นี้
+    async fn find_declined_volunteer_ids(&self, request_id: &str) -> Result<Vec<String>, AppError>;
 }
 
 pub struct Db {
@@ -148,14 +156,35 @@ impl DbRepository for Db {
         Ok(volunteers)
     }
 
+    async fn list_available_volunteers_excluding(
+        &self,
+        required_skills: &[String],
+        exclude_ids: &[String],
+    ) -> Result<Vec<Volunteer>, AppError> {
+        let volunteers = sqlx::query_as::<_, Volunteer>(
+            "SELECT volunteer_id, name, phone, email, skills, area, availability, \
+             last_lat, last_lng, location_updated_at, created_at \
+             FROM volunteers \
+             WHERE availability = 'available' \
+             AND skills @> $1 \
+             AND volunteer_id != ALL($2)",
+        )
+        .bind(required_skills)
+        .bind(exclude_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(volunteers)
+    }
+
     // ── Match ────────────────────────────────────────────────────────────────
 
     async fn create_match(&self, m: &Match) -> Result<(), AppError> {
         sqlx::query(
             "INSERT INTO matches \
              (match_id, request_id, volunteer_id, status, matched_at, \
-              incident_id, requester_email, requester_phone) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+              incident_id, incident_type, requester_email, requester_phone) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(&m.match_id)
         .bind(&m.request_id)
@@ -163,6 +192,7 @@ impl DbRepository for Db {
         .bind(&m.status)
         .bind(m.matched_at)
         .bind(&m.incident_id)
+        .bind(&m.incident_type)
         .bind(&m.requester_email)
         .bind(&m.requester_phone)
         .execute(&self.pool)
@@ -178,7 +208,7 @@ impl DbRepository for Db {
     ) -> Result<Option<Match>, AppError> {
         sqlx::query_as::<_, Match>(
             "SELECT match_id, request_id, volunteer_id, status, matched_at, \
-             incident_id, requester_email, requester_phone \
+             incident_id, incident_type, requester_email, requester_phone \
              FROM matches WHERE request_id = $1 AND volunteer_id = $2 LIMIT 1",
         )
         .bind(request_id)
@@ -191,7 +221,7 @@ impl DbRepository for Db {
     async fn find_match_by_id(&self, match_id: &str) -> Result<Option<Match>, AppError> {
         sqlx::query_as::<_, Match>(
             "SELECT match_id, request_id, volunteer_id, status, matched_at, \
-             incident_id, requester_email, requester_phone \
+             incident_id, incident_type, requester_email, requester_phone \
              FROM matches WHERE match_id = $1",
         )
         .bind(match_id)
@@ -212,5 +242,16 @@ impl DbRepository for Db {
             return Err(AppError::NotFound(format!("match {} not found", match_id)));
         }
         Ok(())
+    }
+
+    async fn find_declined_volunteer_ids(&self, request_id: &str) -> Result<Vec<String>, AppError> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT volunteer_id FROM matches WHERE request_id = $1 AND status = 'declined'",
+        )
+        .bind(request_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
     }
 }

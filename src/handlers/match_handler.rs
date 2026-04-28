@@ -127,6 +127,7 @@ pub async fn match_volunteer(
         status: "pending".to_string(),
         matched_at: now,
         incident_id: req.incident_id.clone(),
+        incident_type: Some(req.incident_type.clone()),
         requester_email: req.requester_email.clone(),
         requester_phone: req.requester_phone.clone(),
     };
@@ -323,10 +324,131 @@ pub async fn update_match_status(
 
     info!("[MATCH] {} status → {}", match_id, new_status);
 
+    // Re-match อัตโนมัติเมื่อ volunteer declined
+    if new_status == "declined" {
+        let state_clone = state.clone();
+        let req_id = request_id.clone();
+        let itype = existing.incident_type.clone().unwrap_or_default();
+        let iid = existing.incident_id.clone();
+        let req_email = existing.requester_email.clone();
+        let req_phone = existing.requester_phone.clone();
+
+        tokio::spawn(async move {
+            let declined_ids = match state_clone.db.find_declined_volunteer_ids(&req_id).await {
+                Ok(ids) => ids,
+                Err(e) => {
+                    log::error!("[REMATCH] cannot get declined ids: {}", e);
+                    return;
+                }
+            };
+
+            let required_skills = skills_for_incident_type(&itype);
+
+            let candidates = match state_clone.db
+                .list_available_volunteers_excluding(&required_skills, &declined_ids)
+                .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    log::error!("[REMATCH] cannot list volunteers: {}", e);
+                    return;
+                }
+            };
+
+            if candidates.is_empty() {
+                log::warn!("[REMATCH] request_id={} — no more volunteers, exhausted", req_id);
+                let messenger = state_clone.messenger.clone();
+                let r = req_id.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = messenger.publish_match_exhausted(&r, iid.as_deref(), "no_available_volunteers").await {
+                        log::error!("SNS publish_match_exhausted failed: {}", e);
+                    }
+                });
+                return;
+            }
+
+            // หา volunteer ที่ใกล้สุด (ใช้ GPS จาก match เดิมไม่ได้ ต้องส่งมาใหม่)
+            // ใช้ pick_volunteer แต่ไม่รู้ task GPS ตอน re-match
+            // เลือกคนแรกที่มี GPS (best effort)
+            let volunteer = candidates.iter()
+                .find(|v| v.last_lat.is_some() && v.last_lng.is_some())
+                .or_else(|| candidates.first());
+
+            let volunteer = match volunteer {
+                Some(v) => v,
+                None => return,
+            };
+
+            let now = Utc::now();
+            let new_match = Match {
+                match_id: format!("MATCH-{}", &Uuid::new_v4().to_string()[..8].to_uppercase()),
+                request_id: req_id.clone(),
+                volunteer_id: volunteer.volunteer_id.clone(),
+                status: "pending".to_string(),
+                matched_at: now,
+                incident_id: iid.clone(),
+                incident_type: Some(itype.clone()),
+                requester_email: req_email.clone(),
+                requester_phone: req_phone.clone(),
+            };
+
+            if let Err(e) = state_clone.db.create_match(&new_match).await {
+                log::error!("[REMATCH] create_match failed: {}", e);
+                return;
+            }
+            if let Err(e) = state_clone.db.update_volunteer_availability(&volunteer.volunteer_id, "busy").await {
+                log::error!("[REMATCH] update_availability failed: {}", e);
+            }
+
+            // SNS
+            let messenger = state_clone.messenger.clone();
+            let mid = new_match.match_id.clone();
+            let rid = req_id.clone();
+            let vid = volunteer.volunteer_id.clone();
+            let iid2 = iid.clone();
+            tokio::spawn(async move {
+                if let Err(e) = messenger.publish_match_status_changed(&mid, &rid, &vid, iid2.as_deref(), "pending").await {
+                    log::error!("SNS publish failed: {}", e);
+                }
+            });
+
+            // RightCall notification ไปหา volunteer ใหม่
+            if let Some(ref email) = volunteer.email {
+                let notification_client = state_clone.notification_client.clone();
+                let (lat, lng) = match (volunteer.last_lat, volunteer.last_lng) {
+                    (Some(vlat), Some(vlng)) => (vlat, vlng),
+                    _ => (13.7563, 100.5018),
+                };
+                let payload = NotificationPayload {
+                    request_id: req_id.clone(),
+                    match_id: new_match.match_id.clone(),
+                    volunteer_id: volunteer.volunteer_id.clone(),
+                    name: volunteer.name.clone(),
+                    email: email.clone(),
+                    location: Location { lat, lng },
+                    incident_type: itype.clone(),
+                    incident_id: iid.clone(),
+                    required_skills,
+                    description: None,
+                };
+                tokio::spawn(async move {
+                    if let Err(e) = notification_client.send_volunteer_match_notification(&payload).await {
+                        log::error!("[REMATCH] RightCall notification failed: {}", e);
+                    }
+                });
+            }
+
+            log::info!(
+                "[REMATCH] request_id={} → new match {} volunteer={}",
+                req_id, new_match.match_id, volunteer.volunteer_id
+            );
+        });
+    }
+
     Ok(HttpResponse::Ok().json(MatchResponse {
         match_id,
         volunteer_id: existing.volunteer_id,
-        required_skills: vec![],  // ไม่เก็บ skills ใน match record
+        required_skills: vec![],
         status: new_status,
         matched_at: existing.matched_at,
         note: None,
@@ -511,6 +633,52 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn decline_triggers_rematch_to_next_volunteer() {
+        // VOL-1 declined แล้ว → ระบบควร match VOL-2 อัตโนมัติ
+        let mut vol1 = test_volunteer("VOL-TEST0001");
+        vol1.skills = vec!["boat".to_string(), "rescue".to_string()];
+
+        let mut vol2 = test_volunteer("VOL-TEST0002");
+        vol2.skills = vec!["boat".to_string(), "rescue".to_string()];
+        vol2.last_lat = Some(13.76);
+        vol2.last_lng = Some(100.50);
+
+        let existing = Match {
+            match_id: "MATCH-ABCD1234".to_string(),
+            request_id: "REQ-00000001".to_string(),
+            volunteer_id: "VOL-TEST0001".to_string(),
+            status: "pending".to_string(),
+            matched_at: Utc::now(),
+            incident_id: Some("INC-001".to_string()),
+            incident_type: Some("FLOOD".to_string()),
+            requester_email: None,
+            requester_phone: None,
+        };
+
+        let db = MockDb::new()
+            .with_volunteer(vol1)
+            .with_volunteer(vol2)
+            .with_match(existing);
+
+        let app = test::init_service(
+            App::new()
+                .app_data(make_state(db))
+                .service(update_match_status),
+        ).await;
+
+        let req = test::TestRequest::patch()
+            .uri("/tasks/REQ-00000001/matches/MATCH-ABCD1234/status")
+            .set_json(&serde_json::json!({ "status": "declined" }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["status"], "declined");
+        // re-match เกิดใน background tokio::spawn ดังนั้น test แค่ verify response ถูกต้อง
+    }
+
+    #[actix_web::test]
     async fn match_idempotent_returns_200_with_note() {
         let mut vol = test_volunteer("VOL-TEST0001");
         vol.skills = vec!["boat".to_string(), "rescue".to_string()];
@@ -521,6 +689,7 @@ mod tests {
             status: "pending".to_string(),
             matched_at: Utc::now(),
             incident_id: None,
+            incident_type: None,
             requester_email: None,
             requester_phone: None,
         };

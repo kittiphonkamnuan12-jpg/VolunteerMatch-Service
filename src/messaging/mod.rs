@@ -24,6 +24,14 @@ pub trait MessengerTrait: Send + Sync {
         incident_id: Option<&str>,
         status: &str,
     ) -> Result<(), AppError>;
+
+    /// Publish match.exhausted เมื่อหา volunteer ไม่ได้แล้วสำหรับ request นี้
+    async fn publish_match_exhausted(
+        &self,
+        request_id: &str,
+        incident_id: Option<&str>,
+        reason: &str,
+    ) -> Result<(), AppError>;
 }
 
 pub struct Messenger {
@@ -152,6 +160,50 @@ impl MessengerTrait for Messenger {
             "[SNS] published match.status_changed | messageId={}",
             message_id
         );
+        Ok(())
+    }
+
+    async fn publish_match_exhausted(
+        &self,
+        request_id: &str,
+        incident_id: Option<&str>,
+        reason: &str,
+    ) -> Result<(), AppError> {
+        let message_id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+
+        let body: Value = json!({
+            "schemaVersion": "v1",
+            "event": "match.exhausted",
+            "request_id": request_id,
+            "incident_id": incident_id,
+            "reason": reason,
+            "timestamp": now,
+        });
+
+        let message_attrs = build_sns_attributes("match.exhausted", &message_id, &now, None);
+
+        if self.match_topic_arn.is_empty() {
+            info!(
+                "[MOCK SNS] match.exhausted | request_id={} reason={}",
+                request_id, reason
+            );
+            return Ok(());
+        }
+
+        self.sns
+            .publish()
+            .topic_arn(&self.match_topic_arn)
+            .message(serde_json::to_string(&body).unwrap())
+            .set_message_attributes(Some(message_attrs))
+            .send()
+            .await
+            .map_err(|e| {
+                error!("SNS publish failed: {}", e);
+                AppError::Internal(format!("SNS publish failed: {}", e))
+            })?;
+
+        info!("[SNS] published match.exhausted | messageId={}", message_id);
         Ok(())
     }
 }

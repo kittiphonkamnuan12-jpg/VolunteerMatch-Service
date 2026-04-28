@@ -98,6 +98,21 @@ impl DbRepository for MockDb {
             .collect())
     }
 
+    async fn list_available_volunteers_excluding(
+        &self,
+        required_skills: &[String],
+        exclude_ids: &[String],
+    ) -> Result<Vec<Volunteer>, AppError> {
+        let vols = self.volunteers.lock().unwrap();
+        Ok(vols
+            .values()
+            .filter(|v| v.availability == "available")
+            .filter(|v| required_skills.iter().all(|s| v.skills.contains(s)))
+            .filter(|v| !exclude_ids.contains(&v.volunteer_id))
+            .cloned()
+            .collect())
+    }
+
     async fn create_match(&self, m: &Match) -> Result<(), AppError> {
         self.matches.lock().unwrap().push(m.clone());
         Ok(())
@@ -128,6 +143,15 @@ impl DbRepository for MockDb {
             None => Err(AppError::NotFound(format!("match {} not found", match_id))),
         }
     }
+
+    async fn find_declined_volunteer_ids(&self, request_id: &str) -> Result<Vec<String>, AppError> {
+        let matches = self.matches.lock().unwrap();
+        Ok(matches
+            .iter()
+            .filter(|m| m.request_id == request_id && m.status == "declined")
+            .map(|m| m.volunteer_id.clone())
+            .collect())
+    }
 }
 
 // ── MockMessenger ─────────────────────────────────────────────────────────────
@@ -152,6 +176,15 @@ impl MessengerTrait for MockMessenger {
         _volunteer_id: &str,
         _incident_id: Option<&str>,
         _status: &str,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    async fn publish_match_exhausted(
+        &self,
+        _request_id: &str,
+        _incident_id: Option<&str>,
+        _reason: &str,
     ) -> Result<(), AppError> {
         Ok(())
     }

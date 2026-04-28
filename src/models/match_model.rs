@@ -13,6 +13,8 @@ pub struct Match {
     pub matched_at: DateTime<Utc>,
     /// incident_id จาก Task Service (ส่งใน SNS event เพื่อให้ subscriber อื่น correlate ได้)
     pub incident_id: Option<String>,
+    /// incident_type เก็บไว้สำหรับ re-match เมื่อ volunteer declined
+    pub incident_type: Option<String>,
     /// email ของผู้ขอความช่วยเหลือ (เก็บไว้เพื่อส่ง notification เมื่อ status เปลี่ยน)
     pub requester_email: Option<String>,
     /// เบอร์โทรผู้ขอความช่วยเหลือ
