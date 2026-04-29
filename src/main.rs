@@ -1,10 +1,14 @@
 use actix_web::{middleware, web, App, HttpServer};
+use actix_web::middleware::from_fn;
 use actix_cors::Cors;
 use aws_config::BehaviorVersion;
+use aws_config::timeout::TimeoutConfig;
 use sqlx::postgres::PgPoolOptions;
 use std::sync::Arc;
+use std::time::Duration;
 use dotenv::dotenv;
 use log::info;
+use uuid::Uuid;
 use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
@@ -63,6 +67,19 @@ mod test_helpers;
 )]
 struct ApiDoc;
 
+async fn trace_id_middleware(
+    req: actix_web::dev::ServiceRequest,
+    next: actix_web::middleware::Next<impl actix_web::body::MessageBody>,
+) -> Result<actix_web::dev::ServiceResponse<impl actix_web::body::MessageBody>, actix_web::Error> {
+    let trace_id = Uuid::new_v4().to_string();
+    let mut res = next.call(req).await?;
+    res.headers_mut().insert(
+        actix_web::http::header::HeaderName::from_static("x-trace-id"),
+        actix_web::http::header::HeaderValue::from_str(&trace_id).unwrap(),
+    );
+    Ok(res)
+}
+
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     dotenv().ok();
@@ -84,7 +101,13 @@ async fn main() -> std::io::Result<()> {
 
     info!("Database connected and migrations applied");
 
+    let timeout_config = TimeoutConfig::builder()
+        .operation_timeout(Duration::from_secs(5))
+        .operation_attempt_timeout(Duration::from_secs(5))
+        .build();
+
     let aws_cfg = aws_config::defaults(BehaviorVersion::latest())
+        .timeout_config(timeout_config)
         .load()
         .await;
 
@@ -142,6 +165,7 @@ async fn main() -> std::io::Result<()> {
                     .allow_any_header()
                     .expose_any_header()
             )
+            .wrap(from_fn(trace_id_middleware))
             .wrap(middleware::Logger::default())
             // Swagger UI
             .service(

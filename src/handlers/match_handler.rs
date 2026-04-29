@@ -445,10 +445,15 @@ pub async fn update_match_status(
         });
     }
 
+    let required_skills = existing.incident_type
+        .as_deref()
+        .map(skills_for_incident_type)
+        .unwrap_or_else(|| vec!["first_aid".to_string()]);
+
     Ok(HttpResponse::Ok().json(MatchResponse {
         match_id,
         volunteer_id: existing.volunteer_id,
-        required_skills: vec![],
+        required_skills,
         status: new_status,
         matched_at: existing.matched_at,
         note: None,

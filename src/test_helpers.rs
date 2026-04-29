@@ -152,6 +152,10 @@ impl DbRepository for MockDb {
             .map(|m| m.volunteer_id.clone())
             .collect())
     }
+
+    async fn ping(&self) -> Result<(), AppError> {
+        Ok(())
+    }
 }
 
 // ── MockMessenger ─────────────────────────────────────────────────────────────

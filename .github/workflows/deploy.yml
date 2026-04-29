@@ -1,0 +1,311 @@
+name: Deploy to AWS EC2 + CloudFront
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:  # รัน manual ได้ด้วย
+
+env:
+  AWS_REGION: us-east-1
+  EC2_USER: ec2-user
+  EC2_TAG_NAME: volunteer-match        # Tag:Name ของ EC2 instance
+  APP_DIR: /opt/volunteer-match
+  SERVICE_NAME: volunteer-match
+  BINARY: volunteer_match_service
+  CF_TAG_KEY: Project
+  CF_TAG_VALUE: volunteer-match        # Tag ที่ติด CloudFront เพื่อ idempotent
+
+jobs:
+  # ─────────────────────────────────────────────────────────────
+  # JOB 1: Build Linux binary
+  # ─────────────────────────────────────────────────────────────
+  build:
+    name: Build (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Rust build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary
+          path: target/release/${{ env.BINARY }}
+          retention-days: 1
+
+  # ─────────────────────────────────────────────────────────────
+  # JOB 2: Deploy + CloudFront
+  # ─────────────────────────────────────────────────────────────
+  deploy:
+    name: Deploy to EC2 & Update CloudFront
+    needs: build
+    runs-on: ubuntu-latest
+    outputs:
+      cloudfront_url: ${{ steps.cloudfront.outputs.url }}
+      ec2_ip: ${{ steps.ec2.outputs.ip }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download binary
+        uses: actions/download-artifact@v4
+        with:
+          name: binary
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ── 1. ค้นหา EC2 Public IP จาก Tag:Name ──────────────────
+      - name: Get EC2 Public IP
+        id: ec2
+        run: |
+          IP=$(aws ec2 describe-instances \
+            --filters \
+              "Name=tag:Name,Values=${{ env.EC2_TAG_NAME }}" \
+              "Name=instance-state-name,Values=running" \
+            --query "Reservations[0].Instances[0].PublicIpAddress" \
+            --output text)
+
+          if [[ -z "$IP" || "$IP" == "None" ]]; then
+            echo "❌ ไม่พบ EC2 instance ที่มี Tag:Name=${{ env.EC2_TAG_NAME }} และอยู่ใน running state"
+            echo "   ตรวจสอบว่า EC2 instance started แล้ว และชื่อ Tag ถูกต้อง"
+            exit 1
+          fi
+
+          echo "✅ EC2 IP: $IP"
+          echo "ip=$IP" >> $GITHUB_OUTPUT
+
+      # ── 2. Deploy binary ไป EC2 ───────────────────────────────
+      - name: Setup SSH key
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.EC2_SSH_PRIVATE_KEY }}" > ~/.ssh/labsuser.pem
+          chmod 400 ~/.ssh/labsuser.pem
+          ssh-keyscan -H ${{ steps.ec2.outputs.ip }} >> ~/.ssh/known_hosts 2>/dev/null
+
+      - name: Upload binary to EC2
+        run: |
+          chmod +x ${{ env.BINARY }}
+          scp -i ~/.ssh/labsuser.pem \
+            ${{ env.BINARY }} \
+            ${{ env.EC2_USER }}@${{ steps.ec2.outputs.ip }}:~/
+
+          scp -i ~/.ssh/labsuser.pem -r \
+            migrations/ \
+            ${{ env.EC2_USER }}@${{ steps.ec2.outputs.ip }}:~/migrations/
+
+      - name: Install & restart service on EC2
+        run: |
+          ssh -i ~/.ssh/labsuser.pem ${{ env.EC2_USER }}@${{ steps.ec2.outputs.ip }} << 'ENDSSH'
+            set -e
+            sudo mkdir -p /opt/volunteer-match
+            sudo cp ~/${{ env.BINARY }} ${{ env.APP_DIR }}/
+            sudo cp -r ~/migrations ${{ env.APP_DIR }}/
+            sudo chmod +x ${{ env.APP_DIR }}/${{ env.BINARY }}
+
+            # สร้าง systemd unit ถ้ายังไม่มี
+            if [ ! -f /etc/systemd/system/${{ env.SERVICE_NAME }}.service ]; then
+              sudo tee /etc/systemd/system/${{ env.SERVICE_NAME }}.service > /dev/null << 'UNIT'
+          [Unit]
+          Description=VolunteerMatch Service
+          After=network.target
+
+          [Service]
+          Type=simple
+          User=ec2-user
+          WorkingDirectory=/opt/volunteer-match
+          EnvironmentFile=/opt/volunteer-match/.env
+          ExecStart=/opt/volunteer-match/volunteer_match_service
+          Restart=always
+          RestartSec=5
+          StandardOutput=journal
+          StandardError=journal
+
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+              sudo systemctl daemon-reload
+              sudo systemctl enable ${{ env.SERVICE_NAME }}
+            fi
+
+            sudo systemctl restart ${{ env.SERVICE_NAME }}
+            sleep 3
+            sudo systemctl is-active ${{ env.SERVICE_NAME }}
+            echo "✅ Service restarted"
+          ENDSSH
+
+      - name: Health check on EC2
+        run: |
+          IP=${{ steps.ec2.outputs.ip }}
+          for i in 1 2 3 4 5; do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://$IP:8080/health || true)
+            if [[ "$STATUS" == "200" ]]; then
+              echo "✅ Health check passed (HTTP $STATUS)"
+              break
+            fi
+            echo "   attempt $i — HTTP $STATUS, retrying..."
+            sleep 5
+          done
+          if [[ "$STATUS" != "200" ]]; then
+            echo "❌ Health check failed after 5 attempts"
+            exit 1
+          fi
+
+      # ── 3. CloudFront: สร้างใหม่ หรือ update Origin ──────────
+      - name: Create or Update CloudFront Distribution
+        id: cloudfront
+        run: |
+          EC2_IP=${{ steps.ec2.outputs.ip }}
+
+          # ค้นหา Distribution ที่มี Tag Project=volunteer-match
+          DIST_ID=$(aws cloudfront list-distributions \
+            --query "DistributionList.Items[?Origins.Items[0].DomainName!=null] | [0].Id" \
+            --output text 2>/dev/null || true)
+
+          # วิธีที่ robust กว่า: ค้นหาจาก Comment ที่ตั้งไว้
+          DIST_ID=$(aws cloudfront list-distributions \
+            --query "DistributionList.Items[?Comment=='volunteer-match-cf'].Id | [0]" \
+            --output text 2>/dev/null || true)
+
+          if [[ -z "$DIST_ID" || "$DIST_ID" == "None" ]]; then
+            echo "🆕 ไม่พบ CloudFront Distribution — กำลังสร้างใหม่..."
+
+            # สร้าง Distribution ใหม่ (forward ทุก HTTP method ไป EC2 port 8080)
+            DIST_JSON=$(aws cloudfront create-distribution \
+              --distribution-config "{
+                \"CallerReference\": \"volunteer-match-$(date +%s)\",
+                \"Comment\": \"volunteer-match-cf\",
+                \"Enabled\": true,
+                \"Origins\": {
+                  \"Quantity\": 1,
+                  \"Items\": [{
+                    \"Id\": \"ec2-origin\",
+                    \"DomainName\": \"$EC2_IP\",
+                    \"CustomOriginConfig\": {
+                      \"HTTPPort\": 8080,
+                      \"HTTPSPort\": 443,
+                      \"OriginProtocolPolicy\": \"http-only\",
+                      \"OriginReadTimeout\": 30,
+                      \"OriginKeepaliveTimeout\": 5
+                    }
+                  }]
+                },
+                \"DefaultCacheBehavior\": {
+                  \"TargetOriginId\": \"ec2-origin\",
+                  \"ViewerProtocolPolicy\": \"redirect-to-https\",
+                  \"AllowedMethods\": {
+                    \"Quantity\": 7,
+                    \"Items\": [\"GET\",\"HEAD\",\"OPTIONS\",\"PUT\",\"POST\",\"PATCH\",\"DELETE\"],
+                    \"CachedMethods\": {
+                      \"Quantity\": 2,
+                      \"Items\": [\"GET\",\"HEAD\"]
+                    }
+                  },
+                  \"ForwardedValues\": {
+                    \"QueryString\": true,
+                    \"Cookies\": {\"Forward\": \"all\"},
+                    \"Headers\": {
+                      \"Quantity\": 1,
+                      \"Items\": [\"*\"]
+                    }
+                  },
+                  \"MinTTL\": 0,
+                  \"DefaultTTL\": 0,
+                  \"MaxTTL\": 0,
+                  \"Compress\": true,
+                  \"TrustedSigners\": {\"Enabled\": false, \"Quantity\": 0}
+                },
+                \"PriceClass\": \"PriceClass_100\"
+              }")
+
+            DIST_ID=$(echo $DIST_JSON | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['Distribution']['Id'])")
+            CF_DOMAIN=$(echo $DIST_JSON | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['Distribution']['DomainName'])")
+
+            # Tag the distribution
+            DIST_ARN=$(echo $DIST_JSON | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['Distribution']['ARN'])")
+            aws cloudfront tag-resource \
+              --resource "$DIST_ARN" \
+              --tags "Items=[{Key=${{ env.CF_TAG_KEY }},Value=${{ env.CF_TAG_VALUE }}}]"
+
+            echo "✅ สร้าง CloudFront Distribution: $DIST_ID"
+            echo "   Domain: $CF_DOMAIN"
+
+          else
+            echo "🔄 พบ Distribution $DIST_ID — กำลัง update Origin IP เป็น $EC2_IP..."
+
+            # ดึง config + ETag ปัจจุบัน
+            CONFIG_FILE=$(mktemp)
+            ETAG=$(aws cloudfront get-distribution-config \
+              --id "$DIST_ID" \
+              --query "ETag" \
+              --output text)
+
+            aws cloudfront get-distribution-config \
+              --id "$DIST_ID" \
+              --query "DistributionConfig" \
+              > "$CONFIG_FILE"
+
+            # อัปเดต Origin DomainName ด้วย python3
+            python3 - "$CONFIG_FILE" "$EC2_IP" << 'PYEOF'
+          import sys, json
+          config_file = sys.argv[1]
+          new_ip = sys.argv[2]
+          with open(config_file) as f:
+              cfg = json.load(f)
+          cfg['Origins']['Items'][0]['DomainName'] = new_ip
+          with open(config_file, 'w') as f:
+              json.dump(cfg, f)
+          PYEOF
+
+            aws cloudfront update-distribution \
+              --id "$DIST_ID" \
+              --if-match "$ETAG" \
+              --distribution-config "file://$CONFIG_FILE"
+
+            CF_DOMAIN=$(aws cloudfront get-distribution \
+              --id "$DIST_ID" \
+              --query "Distribution.DomainName" \
+              --output text)
+
+            echo "✅ Updated CloudFront Origin → $EC2_IP"
+            rm -f "$CONFIG_FILE"
+          fi
+
+          CF_URL="https://$CF_DOMAIN"
+          echo "url=$CF_URL" >> $GITHUB_OUTPUT
+          echo "dist_id=$DIST_ID" >> $GITHUB_OUTPUT
+
+      # ── 4. สรุป Output ────────────────────────────────────────
+      - name: 🎉 Deployment Summary
+        run: |
+          echo ""
+          echo "╔══════════════════════════════════════════════════╗"
+          echo "║          DEPLOYMENT COMPLETE                     ║"
+          echo "╠══════════════════════════════════════════════════╣"
+          echo "║  EC2 IP       : ${{ steps.ec2.outputs.ip }}"
+          echo "║  EC2 Health   : http://${{ steps.ec2.outputs.ip }}:8080/health"
+          echo "║  CloudFront   : ${{ steps.cloudfront.outputs.url }}"
+          echo "║  Health (CF)  : ${{ steps.cloudfront.outputs.url }}/health"
+          echo "╚══════════════════════════════════════════════════╝"
+          echo ""
+          echo "::notice title=CloudFront URL::${{ steps.cloudfront.outputs.url }}"

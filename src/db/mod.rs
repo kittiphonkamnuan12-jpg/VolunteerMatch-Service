@@ -43,6 +43,8 @@ pub trait DbRepository: Send + Sync {
     async fn update_match_status(&self, match_id: &str, status: &str) -> Result<(), AppError>;
     /// ดึง volunteer_id ทั้งหมดที่ declined สำหรับ request นี้
     async fn find_declined_volunteer_ids(&self, request_id: &str) -> Result<Vec<String>, AppError>;
+    /// ตรวจสอบว่า DB ยังตอบสนองอยู่
+    async fn ping(&self) -> Result<(), AppError>;
 }
 
 pub struct Db {
@@ -253,5 +255,13 @@ impl DbRepository for Db {
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
         Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
+    async fn ping(&self) -> Result<(), AppError> {
+        sqlx::query("SELECT 1")
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(|e| AppError::Internal(format!("db ping failed: {}", e)))
     }
 }
