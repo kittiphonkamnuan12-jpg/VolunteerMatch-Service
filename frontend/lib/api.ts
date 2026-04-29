@@ -84,7 +84,7 @@ export const volunteerApi = {
   },
 
   getProfile(volunteerId: string) {
-    return apiFetch<Volunteer>(`/volunteers/${volunteerId}/profile`);
+    return apiFetch<Volunteer>(`/volunteers/${volunteerId}`);
   },
 
   getLocation(volunteerId: string) {
@@ -95,7 +95,7 @@ export const volunteerApi = {
 
   updateLocation(volunteerId: string, lat: number, lng: number) {
     return apiFetch<{ message: string }>(`/volunteers/${volunteerId}/location`, {
-      method: "PUT",
+      method: "PATCH",
       body: JSON.stringify({ lat, lng }),
     });
   },
