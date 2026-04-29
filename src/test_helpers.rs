@@ -153,6 +153,14 @@ impl DbRepository for MockDb {
             .collect())
     }
 
+    async fn list_volunteers(&self) -> Result<Vec<Volunteer>, AppError> {
+        Ok(self.volunteers.lock().unwrap().values().cloned().collect())
+    }
+
+    async fn list_matches(&self) -> Result<Vec<Match>, AppError> {
+        Ok(self.matches.lock().unwrap().clone())
+    }
+
     async fn ping(&self) -> Result<(), AppError> {
         Ok(())
     }

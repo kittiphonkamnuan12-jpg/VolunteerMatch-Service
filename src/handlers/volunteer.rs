@@ -1,4 +1,4 @@
-use actix_web::{get, patch, post, web, HttpResponse};
+use actix_web::{get, patch, post, put, web, HttpResponse};
 use chrono::Utc;
 use uuid::Uuid;
 use log::info;
@@ -196,6 +196,56 @@ pub async fn get_volunteer_profile(
         availability: v.availability,
         created_at: v.created_at,
     }))
+}
+
+/// GET /volunteers — list ทุกคน
+#[get("/volunteers")]
+pub async fn list_volunteers(state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
+    let volunteers = state.db.list_volunteers().await?;
+    Ok(HttpResponse::Ok().json(volunteers))
+}
+
+/// PATCH /volunteers/{volunteer_id}/availability — เปลี่ยน status (available/busy/completed)
+#[patch("/volunteers/{volunteer_id}/availability")]
+pub async fn update_availability(
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+    body: web::Json<serde_json::Value>,
+) -> Result<HttpResponse, AppError> {
+    let volunteer_id = path.into_inner();
+    let availability = body
+        .get("availability")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AppError::BadRequest("availability is required".to_string()))?;
+
+    if !["available", "busy"].contains(&availability) {
+        return Err(AppError::BadRequest(
+            "availability must be 'available' or 'busy'".to_string(),
+        ));
+    }
+
+    state
+        .db
+        .get_volunteer(&volunteer_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("volunteer {} not found", volunteer_id)))?;
+
+    state
+        .db
+        .update_volunteer_availability(&volunteer_id, availability)
+        .await?;
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "volunteer_id": volunteer_id,
+        "availability": availability
+    })))
+}
+
+/// GET /matches — list ทุก match
+#[get("/matches")]
+pub async fn list_matches(state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
+    let matches = state.db.list_matches().await?;
+    Ok(HttpResponse::Ok().json(matches))
 }
 
 #[cfg(test)]

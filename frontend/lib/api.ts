@@ -1,4 +1,4 @@
-const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8080/v1";
+const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "/api/proxy";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -76,6 +76,10 @@ async function apiFetch<T>(
 // ── Volunteer API ──────────────────────────────────────────────────────────
 
 export const volunteerApi = {
+  list() {
+    return apiFetch<Volunteer[]>("/volunteers");
+  },
+
   register(body: RegisterVolunteerRequest) {
     return apiFetch<{ volunteer_id: string; name: string }>("/volunteers", {
       method: "POST",
@@ -99,11 +103,25 @@ export const volunteerApi = {
       body: JSON.stringify({ lat, lng }),
     });
   },
+
+  updateAvailability(volunteerId: string, availability: "available" | "busy") {
+    return apiFetch<{ volunteer_id: string; availability: string }>(
+      `/volunteers/${volunteerId}/availability`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ availability }),
+      }
+    );
+  },
 };
 
 // ── Match API ──────────────────────────────────────────────────────────────
 
 export const matchApi = {
+  list() {
+    return apiFetch<Match[]>("/matches");
+  },
+
   create(requestId: string, body: MatchRequest) {
     return apiFetch<MatchResponse>(`/tasks/${requestId}/match`, {
       method: "POST",

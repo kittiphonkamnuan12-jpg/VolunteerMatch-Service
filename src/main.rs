@@ -176,10 +176,13 @@ async fn main() -> std::io::Result<()> {
             .service(handlers::health::health_check)
             .service(
                 web::scope("/v1")
+                    .service(handlers::volunteer::list_volunteers)
                     .service(handlers::volunteer::register_volunteer)
                     .service(handlers::volunteer::update_location)
                     .service(handlers::volunteer::get_location)
                     .service(handlers::volunteer::get_volunteer_profile)
+                    .service(handlers::volunteer::update_availability)
+                    .service(handlers::volunteer::list_matches)
                     .service(handlers::match_handler::match_volunteer)
                     .service(handlers::match_handler::update_match_status),
             )
