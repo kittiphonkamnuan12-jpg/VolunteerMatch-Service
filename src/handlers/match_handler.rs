@@ -9,7 +9,7 @@ use crate::models::match_model::{Match, MatchRequest, MatchResponse, UpdateMatch
 use crate::models::volunteer::Volunteer;
 use crate::notification_client::{NotificationPayload, RequesterNotificationPayload, Location};
 
-const MAX_RADIUS_KM: f64 = 50.0;
+const RADIUS_STEPS_KM: &[f64] = &[50.0, 100.0, 200.0];
 
 fn haversine_km(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
     let r = 6371.0_f64;
@@ -20,12 +20,13 @@ fn haversine_km(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
     r * 2.0 * a.sqrt().asin()
 }
 
-/// เลือก volunteer ที่ใกล้ task ที่สุด (ภายใน MAX_RADIUS_KM) โดยใช้ GPS เท่านั้น
+/// เลือก volunteer ที่ใกล้ task ที่สุดภายใน radius_km
 /// ถ้า task หรือ volunteer ไม่มี GPS จะข้ามคนนั้น
-fn pick_volunteer<'a>(
+fn pick_volunteer_within<'a>(
     candidates: &'a [Volunteer],
     task_lat: Option<f64>,
     task_lng: Option<f64>,
+    radius_km: f64,
 ) -> Option<&'a Volunteer> {
     let (tlat, tlng) = (task_lat?, task_lng?);
     candidates
@@ -33,10 +34,53 @@ fn pick_volunteer<'a>(
         .filter_map(|v| {
             let (vlat, vlng) = (v.last_lat?, v.last_lng?);
             let dist = haversine_km(vlat, vlng, tlat, tlng);
-            if dist <= MAX_RADIUS_KM { Some((v, dist)) } else { None }
+            if dist <= radius_km { Some((v, dist)) } else { None }
         })
         .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
         .map(|(v, _)| v)
+}
+
+/// ลอง radius steps (50→100→200km) แล้ว unlimited
+/// คืน (volunteer, note)
+fn pick_volunteer_with_expansion<'a>(
+    candidates: &'a [Volunteer],
+    task_lat: Option<f64>,
+    task_lng: Option<f64>,
+) -> Option<(&'a Volunteer, String)> {
+    for &radius in RADIUS_STEPS_KM {
+        if let Some(v) = pick_volunteer_within(candidates, task_lat, task_lng, radius) {
+            let note = if radius > RADIUS_STEPS_KM[0] {
+                format!("matched with expanded radius {}km", radius)
+            } else {
+                String::new()
+            };
+            return Some((v, note));
+        }
+    }
+    // unlimited — เลือกคนแรกที่มี GPS
+    if task_lat.is_some() && task_lng.is_some() {
+        if let Some(v) = candidates.iter().find(|v| v.last_lat.is_some() && v.last_lng.is_some()) {
+            return Some((v, "matched with no radius limit".to_string()));
+        }
+    }
+    // ไม่มี GPS เลย — เลือกคนแรก
+    candidates.first().map(|v| (v, "matched without GPS (no coordinates available)".to_string()))
+}
+
+/// skill fallback: คืน skill subsets ที่ลดหลั่นลง
+/// เช่น [boat, rescue] → [[boat, rescue], [rescue], [first_aid]]
+fn skill_fallbacks(full_skills: &[String]) -> Vec<Vec<String>> {
+    let mut result = vec![full_skills.to_vec()];
+    // ลอง subset ที่ตัดตัวแรกออกทีละตัว
+    for i in 1..full_skills.len() {
+        result.push(full_skills[i..].to_vec());
+    }
+    // fallback สุดท้าย: first_aid เสมอ
+    let fallback = vec!["first_aid".to_string()];
+    if !result.contains(&fallback) {
+        result.push(fallback);
+    }
+    result
 }
 
 #[utoipa::path(
@@ -80,43 +124,57 @@ pub async fn match_volunteer(
         request_id, req.incident_id, req.incident_type, required_skills
     );
 
-    // ค้นหา volunteer ที่ available และ skills ตรง
-    let candidates = state
-        .db
-        .list_available_volunteers(&required_skills)
-        .await?;
+    // ── Radius expansion + Skill fallback ────────────────────────────────────
+    // ลำดับ: full skills @ 50km → 100km → 200km → unlimited
+    //        → partial skills @ 50km → 100km → 200km → unlimited
+    let skill_sets = skill_fallbacks(&required_skills);
+    // (volunteer, matched_skills, note)
+    let mut found: Option<(Volunteer, Vec<String>, String)> = None;
+    let mut idempotency_checked = false;
 
-    if candidates.is_empty() {
-        return Err(AppError::UnprocessableEntity(format!(
-            "no available volunteers with skills {:?} for incident_type={}",
-            required_skills, req.incident_type
-        )));
-    }
+    'outer: for (skill_idx, skills) in skill_sets.iter().enumerate() {
+        let candidates = state.db.list_available_volunteers(skills).await?;
+        if candidates.is_empty() {
+            continue;
+        }
 
-    // Idempotency check
-    for v in &candidates {
-        if let Some(m) = state
-            .db
-            .find_match_by_task_volunteer(&request_id, &v.volunteer_id)
-            .await?
-        {
-            info!("[MATCH] duplicate request, returning existing: {}", m.match_id);
-            return Ok(HttpResponse::Ok().json(MatchResponse {
-                match_id: m.match_id,
-                volunteer_id: m.volunteer_id,
-                required_skills,
-                status: m.status,
-                matched_at: m.matched_at,
-                note: Some("match already exists".to_string()),
-            }));
+        // Idempotency check — ทำครั้งเดียวเมื่อมี candidate ชุดแรก
+        if !idempotency_checked {
+            idempotency_checked = true;
+            for v in &candidates {
+                if let Some(m) = state
+                    .db
+                    .find_match_by_task_volunteer(&request_id, &v.volunteer_id)
+                    .await?
+                {
+                    info!("[MATCH] duplicate request, returning existing: {}", m.match_id);
+                    return Ok(HttpResponse::Ok().json(MatchResponse {
+                        match_id: m.match_id,
+                        volunteer_id: m.volunteer_id,
+                        required_skills: required_skills.clone(),
+                        status: m.status,
+                        matched_at: m.matched_at,
+                        note: Some("match already exists".to_string()),
+                    }));
+                }
+            }
+        }
+
+        if let Some((v, radius_note)) = pick_volunteer_with_expansion(&candidates, req.task_lat, req.task_lng) {
+            let note = if skill_idx > 0 {
+                let skill_note = format!("skill fallback to {:?}", skills);
+                if radius_note.is_empty() { skill_note } else { format!("{}, {}", skill_note, radius_note) }
+            } else {
+                radius_note
+            };
+            found = Some((v.clone(), skills.clone(), note));
+            break 'outer;
         }
     }
 
-    // เลือก volunteer ที่เหมาะสมที่สุด (ใกล้สุด)
-    let volunteer = pick_volunteer(&candidates, req.task_lat, req.task_lng)
-        .ok_or_else(|| AppError::UnprocessableEntity(
-            "no available volunteers within GPS range (50km) or GPS coordinates missing".to_string(),
-        ))?;
+    let (volunteer, matched_skills, match_note) = found.ok_or_else(|| AppError::UnprocessableEntity(
+        "no available volunteers found (tried radius expansion up to 200km+ and skill fallback)".to_string(),
+    ))?;
 
     // Create match record
     let now = Utc::now();
@@ -166,7 +224,7 @@ pub async fn match_volunteer(
             location: Location { lat, lng },
             incident_type: req.incident_type.clone(),
             incident_id: req.incident_id.clone(),
-            required_skills: required_skills.clone(),
+            required_skills: matched_skills.clone(),
             description: req.description.clone(),
         };
         tokio::spawn(async move {
@@ -209,17 +267,17 @@ pub async fn match_volunteer(
     }
 
     info!(
-        "[MATCH] created: {} volunteer={} task={} skills={:?}",
-        new_match.match_id, volunteer.volunteer_id, request_id, required_skills
+        "[MATCH] created: {} volunteer={} task={} skills={:?} note={}",
+        new_match.match_id, volunteer.volunteer_id, request_id, matched_skills, match_note
     );
 
     Ok(HttpResponse::Created().json(MatchResponse {
         match_id: new_match.match_id,
         volunteer_id: volunteer.volunteer_id.clone(),
-        required_skills,
+        required_skills: matched_skills,
         status: "pending".to_string(),
         matched_at: now,
-        note: None,
+        note: if match_note.is_empty() { None } else { Some(match_note) },
     }))
 }
 
@@ -581,8 +639,9 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
+    // radius expansion: volunteer ที่ ~700km ยังควร match ได้ผ่าน unlimited fallback
     #[actix_web::test]
-    async fn match_gps_too_far_returns_422() {
+    async fn match_gps_far_matches_via_unlimited_fallback() {
         let mut vol = test_volunteer("VOL-TEST0001");
         vol.skills = vec!["boat".to_string(), "rescue".to_string()];
         let db = MockDb::new().with_volunteer(vol);
@@ -599,6 +658,36 @@ mod tests {
                 "incident_id": "INC-001",
                 "incident_type": "FLOOD",
                 "task_lat": 18.7883,  // Chiang Mai ~700km
+                "task_lng": 98.9853,
+                "volunteers_needed": 2
+            }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        // ระบบ expand radius → unlimited → match ได้
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["volunteer_id"], "VOL-TEST0001");
+        // note ควรบอกว่า expand radius
+        assert!(body["note"].as_str().unwrap_or("").contains("no radius limit"));
+    }
+
+    // ถ้าไม่มี volunteer เลย ยังคืน 422
+    #[actix_web::test]
+    async fn match_no_volunteers_at_all_returns_422() {
+        let app = test::init_service(
+            App::new()
+                .app_data(make_state(MockDb::new()))
+                .service(match_volunteer),
+        ).await;
+
+        let req = test::TestRequest::post()
+            .uri("/tasks/REQ-00000001/match")
+            .set_json(&serde_json::json!({
+                "request_id": "REQ-00000001",
+                "incident_id": "INC-001",
+                "incident_type": "FLOOD",
+                "task_lat": 18.7883,
                 "task_lng": 98.9853,
                 "volunteers_needed": 2
             }))
