@@ -7,7 +7,7 @@ use crate::AppState;
 use crate::errors::AppError;
 use crate::models::match_model::{Match, MatchRequest, MatchResponse, UpdateMatchStatusRequest, skills_for_incident_type};
 use crate::models::volunteer::Volunteer;
-use crate::notification_client::{NotificationPayload, RequesterNotificationPayload, Location};
+use crate::notification_client::{NotificationPayload, Location, VolunteerInfo, VictimInfo};
 
 const RADIUS_STEPS_KM: &[f64] = &[50.0, 100.0, 200.0];
 
@@ -206,7 +206,7 @@ pub async fn match_volunteer(
     });
 
     // Send RightCall notification (async)
-    if let Some(ref email) = volunteer.email {
+    {
         let notification_client = state.notification_client.clone();
         let (lat, lng) = match (req.task_lat, req.task_lng) {
             (Some(tlat), Some(tlng)) => (tlat, tlng),
@@ -216,54 +216,31 @@ pub async fn match_volunteer(
             }
         };
         let payload = NotificationPayload {
-            request_id: request_id.clone(),
             match_id: new_match.match_id.clone(),
-            volunteer_id: volunteer.volunteer_id.clone(),
-            name: volunteer.name.clone(),
-            email: email.clone(),
-            location: Location { lat, lng },
-            incident_type: req.incident_type.clone(),
+            task_id: request_id.clone(),
+            task_title: req.description.clone(),
             incident_id: req.incident_id.clone(),
-            required_skills: matched_skills.clone(),
-            description: req.description.clone(),
+            incident_type: req.incident_type.clone(),
+            urgency: None,
+            volunteers_needed: Some(req.volunteers_needed as i32),
+            location_id: Some(volunteer.area.clone()),
+            location: Location { lat, lng },
+            volunteer: VolunteerInfo {
+                id: volunteer.volunteer_id.clone(),
+                name: volunteer.name.clone(),
+                email: volunteer.email.clone(),
+                phone: volunteer.phone.clone(),
+            },
+            victim: VictimInfo {
+                email: req.requester_email.clone(),
+                phone: req.requester_phone.clone(),
+            },
         };
         tokio::spawn(async move {
-            if let Err(e) = notification_client.send_volunteer_match_notification(&payload).await {
+            if let Err(e) = notification_client.send_notification(&payload).await {
                 log::error!("RightCall notification failed: {}", e);
             }
         });
-    } else {
-        warn!("[MATCH] volunteer {} has no email, skipping volunteer notification", volunteer.volunteer_id);
-    }
-
-    // Send RightCall notification to requester (async)
-    if let Some(ref requester_email) = req.requester_email {
-        let notification_client = state.notification_client.clone();
-        let (lat, lng) = match (req.task_lat, req.task_lng) {
-            (Some(tlat), Some(tlng)) => (tlat, tlng),
-            _ => match (volunteer.last_lat, volunteer.last_lng) {
-                (Some(vlat), Some(vlng)) => (vlat, vlng),
-                _ => (13.7563, 100.5018),
-            }
-        };
-        let payload = RequesterNotificationPayload {
-            request_id: request_id.clone(),
-            match_id: new_match.match_id.clone(),
-            incident_id: req.incident_id.clone(),
-            email: requester_email.clone(),
-            phone: req.requester_phone.clone(),
-            volunteer_name: volunteer.name.clone(),
-            volunteer_id: volunteer.volunteer_id.clone(),
-            status: "pending".to_string(),
-            location: Location { lat, lng },
-        };
-        tokio::spawn(async move {
-            if let Err(e) = notification_client.send_requester_notification(&payload).await {
-                log::error!("RightCall requester notification failed: {}", e);
-            }
-        });
-    } else {
-        warn!("[MATCH] no requester_email, skipping requester notification");
     }
 
     info!(
@@ -350,33 +327,41 @@ pub async fn update_match_status(
         }
     });
 
-    // Notify requester when volunteer accepted or completed
+    // Notify when volunteer accepted or completed
     if new_status == "accepted" || new_status == "completed" {
-        if let Some(ref requester_email) = existing.requester_email {
-            let notification_client = state.notification_client.clone();
-            // Look up volunteer for name
-            if let Ok(Some(vol)) = state.db.get_volunteer(&existing.volunteer_id).await {
-                let (lat, lng) = match (vol.last_lat, vol.last_lng) {
-                    (Some(vlat), Some(vlng)) => (vlat, vlng),
-                    _ => (13.7563, 100.5018),
-                };
-                let payload = RequesterNotificationPayload {
-                    request_id: request_id.clone(),
-                    match_id: match_id.clone(),
-                    incident_id: existing.incident_id.clone(),
-                    email: requester_email.clone(),
+        let notification_client = state.notification_client.clone();
+        if let Ok(Some(vol)) = state.db.get_volunteer(&existing.volunteer_id).await {
+            let (lat, lng) = match (vol.last_lat, vol.last_lng) {
+                (Some(vlat), Some(vlng)) => (vlat, vlng),
+                _ => (13.7563, 100.5018),
+            };
+            let incident_type = existing.incident_type.clone().unwrap_or_default();
+            let payload = NotificationPayload {
+                match_id: match_id.clone(),
+                task_id: request_id.clone(),
+                task_title: None,
+                incident_id: existing.incident_id.clone(),
+                incident_type,
+                urgency: None,
+                volunteers_needed: None,
+                location_id: Some(vol.area.clone()),
+                location: Location { lat, lng },
+                volunteer: VolunteerInfo {
+                    id: vol.volunteer_id.clone(),
+                    name: vol.name.clone(),
+                    email: vol.email.clone(),
+                    phone: vol.phone.clone(),
+                },
+                victim: VictimInfo {
+                    email: existing.requester_email.clone(),
                     phone: existing.requester_phone.clone(),
-                    volunteer_name: vol.name.clone(),
-                    volunteer_id: vol.volunteer_id.clone(),
-                    status: new_status.clone(),
-                    location: Location { lat, lng },
-                };
-                tokio::spawn(async move {
-                    if let Err(e) = notification_client.send_requester_notification(&payload).await {
-                        log::error!("RightCall requester notification failed: {}", e);
-                    }
-                });
-            }
+                },
+            };
+            tokio::spawn(async move {
+                if let Err(e) = notification_client.send_notification(&payload).await {
+                    log::error!("RightCall notification failed: {}", e);
+                }
+            });
         }
     }
 
@@ -471,26 +456,35 @@ pub async fn update_match_status(
             });
 
             // RightCall notification ไปหา volunteer ใหม่
-            if let Some(ref email) = volunteer.email {
+            {
                 let notification_client = state_clone.notification_client.clone();
                 let (lat, lng) = match (volunteer.last_lat, volunteer.last_lng) {
                     (Some(vlat), Some(vlng)) => (vlat, vlng),
                     _ => (13.7563, 100.5018),
                 };
                 let payload = NotificationPayload {
-                    request_id: req_id.clone(),
                     match_id: new_match.match_id.clone(),
-                    volunteer_id: volunteer.volunteer_id.clone(),
-                    name: volunteer.name.clone(),
-                    email: email.clone(),
-                    location: Location { lat, lng },
-                    incident_type: itype.clone(),
+                    task_id: req_id.clone(),
+                    task_title: None,
                     incident_id: iid.clone(),
-                    required_skills,
-                    description: None,
+                    incident_type: itype.clone(),
+                    urgency: None,
+                    volunteers_needed: None,
+                    location_id: Some(volunteer.area.clone()),
+                    location: Location { lat, lng },
+                    volunteer: VolunteerInfo {
+                        id: volunteer.volunteer_id.clone(),
+                        name: volunteer.name.clone(),
+                        email: volunteer.email.clone(),
+                        phone: volunteer.phone.clone(),
+                    },
+                    victim: VictimInfo {
+                        email: req_email.clone(),
+                        phone: req_phone.clone(),
+                    },
                 };
                 tokio::spawn(async move {
-                    if let Err(e) = notification_client.send_volunteer_match_notification(&payload).await {
+                    if let Err(e) = notification_client.send_notification(&payload).await {
                         log::error!("[REMATCH] RightCall notification failed: {}", e);
                     }
                 });

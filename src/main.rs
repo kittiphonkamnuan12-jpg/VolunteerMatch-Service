@@ -18,6 +18,7 @@ mod handlers;
 mod messaging;
 mod models;
 mod notification_client;
+mod sqs_consumer;
 
 use db::{Db, DbRepository};
 use messaging::{Messenger, MessengerTrait};
@@ -113,6 +114,16 @@ async fn main() -> std::io::Result<()> {
 
     let sns_client = aws_sdk_sns::Client::new(&aws_cfg);
 
+    let sqs_timeout_config = TimeoutConfig::builder()
+        .operation_timeout(Duration::from_secs(30))
+        .operation_attempt_timeout(Duration::from_secs(30))
+        .build();
+    let sqs_aws_cfg = aws_config::defaults(BehaviorVersion::latest())
+        .timeout_config(sqs_timeout_config)
+        .load()
+        .await;
+    let sqs_client = aws_sdk_sqs::Client::new(&sqs_aws_cfg);
+
     let db: Arc<dyn DbRepository> = Arc::new(Db::new(pool));
     let messenger: Arc<dyn MessengerTrait> = Arc::new(Messenger::new(sns_client));
 
@@ -126,6 +137,26 @@ async fn main() -> std::io::Result<()> {
     }
     let notification_client = Arc::new(NotificationClient::new(notification_service_url));
 
+    let app_state = Arc::new(AppState {
+        db: Arc::clone(&db),
+        messenger: Arc::clone(&messenger),
+        notification_client: Arc::clone(&notification_client),
+    });
+
+    // Spawn SQS consumer if queue URL is configured
+    let sqs_queue_url = std::env::var("SQS_QUEUE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    if let Some(queue_url) = sqs_queue_url {
+        let consumer_state = Arc::clone(&app_state);
+        let consumer_sns = aws_sdk_sns::Client::new(&sqs_aws_cfg);
+        tokio::spawn(async move {
+            sqs_consumer::run(sqs_client, consumer_sns, queue_url, consumer_state).await;
+        });
+    } else {
+        info!("[SQS] SQS_QUEUE_URL not set — consumer disabled");
+    }
+
     let host = std::env::var("HOST").unwrap_or("0.0.0.0".to_string());
     let port: u16 = std::env::var("PORT")
         .unwrap_or("8080".to_string())
@@ -138,11 +169,7 @@ async fn main() -> std::io::Result<()> {
     let openapi = ApiDoc::openapi();
 
     HttpServer::new(move || {
-        let state = web::Data::new(AppState {
-            db: Arc::clone(&db),
-            messenger: Arc::clone(&messenger),
-            notification_client: Arc::clone(&notification_client),
-        });
+        let state = web::Data::from(Arc::clone(&app_state));
 
         App::new()
             .app_data(state)
