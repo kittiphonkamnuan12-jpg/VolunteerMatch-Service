@@ -19,6 +19,8 @@ pub struct Match {
     pub requester_email: Option<String>,
     /// เบอร์โทรผู้ขอความช่วยเหลือ
     pub requester_phone: Option<String>,
+    /// จำนวนอาสาที่ต้องการทั้งหมดสำหรับ request นี้
+    pub volunteers_needed: i32,
 }
 
 /// derive required_skills จาก incident_type
@@ -66,6 +68,8 @@ pub struct MatchResponse {
     pub required_skills: Vec<String>,
     pub status: String,
     pub matched_at: DateTime<Utc>,
+    pub volunteers_needed: i32,
+    pub volunteers_matched: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }

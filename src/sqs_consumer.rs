@@ -8,7 +8,9 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::models::match_model::{Match, skills_for_incident_type};
+use crate::models::volunteer::Volunteer;
 use crate::notification_client::{NotificationPayload, Location, VolunteerInfo, VictimInfo};
+use crate::handlers::match_handler::{skill_fallbacks, pick_volunteer_with_expansion};
 
 #[derive(Debug, Deserialize)]
 struct SnsEnvelope {
@@ -101,19 +103,20 @@ pub async fn run(sqs: SqsClient, sns: SnsClient, queue_url: String, state: Arc<A
                     }
                     "Notification" => {
                         let inner = envelope.message.unwrap_or_default();
-                        match parse_request(&inner) {
+                        let ok = match parse_request(&inner) {
                             Ok(req) => {
                                 info!(
                                     "[SQS] request_id={} incident_type={} volunteers_needed={}",
                                     req.request_id, req.incident_type, req.volunteers_needed
                                 );
-                                process_request(&state, req).await;
+                                process_request(&state, req).await
                             }
                             Err(e) => {
                                 warn!("[SQS] parse failed: {} — body={}", e, &inner[..inner.len().min(300)]);
+                                true // parse failure is permanent, not retryable
                             }
-                        }
-                        delete_message(&sqs, &queue_url, &receipt).await;
+                        };
+                        if ok { delete_message(&sqs, &queue_url, &receipt).await; }
                         continue;
                     }
                     _ => {}
@@ -121,20 +124,20 @@ pub async fn run(sqs: SqsClient, sns: SnsClient, queue_url: String, state: Arc<A
             }
 
             // Direct JSON (ไม่ได้ wrap ด้วย SNS)
-            match parse_request(&body) {
+            let ok = match parse_request(&body) {
                 Ok(req) => {
                     info!(
                         "[SQS] request_id={} incident_type={} volunteers_needed={}",
                         req.request_id, req.incident_type, req.volunteers_needed
                     );
-                    process_request(&state, req).await;
+                    process_request(&state, req).await
                 }
                 Err(e) => {
                     warn!("[SQS] parse failed: {} — body={}", e, &body[..body.len().min(300)]);
+                    true // parse failure is permanent, not retryable
                 }
-            }
-
-            delete_message(&sqs, &queue_url, &receipt).await;
+            };
+            if ok { delete_message(&sqs, &queue_url, &receipt).await; }
         }
     }
 }
@@ -143,28 +146,152 @@ fn parse_request(body: &str) -> Result<DisasterRequest, Box<dyn std::error::Erro
     Ok(serde_json::from_str(body)?)
 }
 
-async fn process_request(state: &Arc<AppState>, req: DisasterRequest) {
+/// Returns true = message should be deleted, false = keep for retry (transient DB error)
+async fn process_request(state: &Arc<AppState>, req: DisasterRequest) -> bool {
     if req.volunteers_needed <= 0 {
         warn!("[SQS] request_id={} volunteers_needed<=0, skipping", req.request_id);
-        return;
+        return true;
     }
 
-    let required_skills = skills_for_incident_type(&req.incident_type);
+    let active_count = match state.db.count_active_matches_for_request(&req.request_id).await {
+        Ok(n) => n,
+        Err(e) => { error!("[SQS] count_active_matches failed: {}", e); return false; }
+    };
+
+    if active_count >= req.volunteers_needed as i64 {
+        info!(
+            "[SQS] request_id={} already fully matched ({}/{}), skipping",
+            req.request_id, active_count, req.volunteers_needed
+        );
+        return true;
+    }
+
+    let still_needed = req.volunteers_needed as i64 - active_count;
+
     let task_lat = req.location.as_ref().map(|l| l.lat);
     let task_lng = req.location.as_ref().map(|l| l.lng);
     let requester_email = req.contact.as_ref().and_then(|c| c.email.clone());
     let requester_phone = req.contact.as_ref().and_then(|c| c.phone.clone());
 
-    let candidates = match state.db.list_available_volunteers(&required_skills).await {
-        Ok(c) => c,
-        Err(e) => {
-            error!("[SQS] list_available_volunteers failed: {}", e);
-            return;
-        }
+    let required_skills = skills_for_incident_type(&req.incident_type);
+    let skill_sets = skill_fallbacks(&required_skills);
+
+    let mut exclude_ids = match state.db.find_active_volunteer_ids_for_request(&req.request_id).await {
+        Ok(ids) => ids,
+        Err(e) => { error!("[SQS] find_active_ids failed: {}", e); return false; }
     };
 
-    if candidates.is_empty() {
-        warn!("[SQS] request_id={} — no volunteers for {:?}", req.request_id, required_skills);
+    let mut newly_matched = 0i32;
+
+    for _ in 0..still_needed {
+        let mut picked: Option<Volunteer> = None;
+
+        for skills in &skill_sets {
+            let candidates = match state.db.list_available_volunteers_excluding(skills, &exclude_ids).await {
+                Ok(c) => c,
+                Err(e) => { error!("[SQS] list_available_volunteers failed: {}", e); return false; }
+            };
+            if candidates.is_empty() { continue; }
+
+            if let Some((v, _)) = pick_volunteer_with_expansion(&candidates, task_lat, task_lng) {
+                picked = Some(v.clone());
+                break;
+            }
+        }
+
+        let volunteer = match picked {
+            Some(v) => v,
+            None => break,
+        };
+
+        let now = Utc::now();
+        let new_match = Match {
+            match_id: format!("MATCH-{}", &Uuid::new_v4().to_string()[..8].to_uppercase()),
+            request_id: req.request_id.clone(),
+            volunteer_id: volunteer.volunteer_id.clone(),
+            status: "pending".to_string(),
+            matched_at: now,
+            incident_id: req.incident_id.clone(),
+            incident_type: Some(req.incident_type.clone()),
+            requester_email: requester_email.clone(),
+            requester_phone: requester_phone.clone(),
+            volunteers_needed: req.volunteers_needed,
+        };
+
+        if let Err(e) = state.db.create_match(&new_match).await {
+            error!("[SQS] create_match failed: {}", e);
+            return false;
+        }
+        if let Err(e) = state.db.update_volunteer_availability(&volunteer.volunteer_id, "busy").await {
+            error!("[SQS] update_availability failed: {}", e);
+        }
+
+        exclude_ids.push(volunteer.volunteer_id.clone());
+        newly_matched += 1;
+
+        {
+            let messenger = state.messenger.clone();
+            let mid = new_match.match_id.clone();
+            let rid = req.request_id.clone();
+            let vid = volunteer.volunteer_id.clone();
+            let iid = req.incident_id.clone();
+            tokio::spawn(async move {
+                if let Err(e) = messenger
+                    .publish_match_status_changed(&mid, &rid, &vid, iid.as_deref(), "pending")
+                    .await
+                {
+                    error!("SNS publish failed: {}", e);
+                }
+            });
+        }
+
+        let (lat, lng) = match (task_lat, task_lng) {
+            (Some(tlat), Some(tlng)) => (tlat, tlng),
+            _ => match (volunteer.last_lat, volunteer.last_lng) {
+                (Some(vlat), Some(vlng)) => (vlat, vlng),
+                _ => (13.7563, 100.5018),
+            },
+        };
+
+        {
+            let nc = state.notification_client.clone();
+            let payload = NotificationPayload {
+                match_id: new_match.match_id.clone(),
+                task_id: req.request_id.clone(),
+                task_title: req.description.clone(),
+                incident_id: req.incident_id.clone(),
+                incident_type: req.incident_type.clone(),
+                urgency: req.urgency.clone(),
+                volunteers_needed: Some(req.volunteers_needed),
+                location_id: Some(volunteer.area.clone()),
+                location: Location { lat, lng },
+                volunteer: VolunteerInfo {
+                    id: volunteer.volunteer_id.clone(),
+                    name: volunteer.name.clone(),
+                    email: volunteer.email.clone(),
+                    phone: volunteer.phone.clone(),
+                },
+                victim: VictimInfo {
+                    email: requester_email.clone(),
+                    phone: requester_phone.clone(),
+                },
+            };
+            tokio::spawn(async move {
+                if let Err(e) = nc.send_notification(&payload).await {
+                    error!("[SQS] RightCall notification failed: {}", e);
+                }
+            });
+        }
+
+        info!(
+            "[SQS] matched {} volunteer={} request_id={} ({}/{})",
+            new_match.match_id, volunteer.volunteer_id, req.request_id,
+            active_count + newly_matched as i64, req.volunteers_needed
+        );
+    }
+
+    if newly_matched == 0 {
+        warn!("[SQS] request_id={} — no volunteers after skill fallback", req.request_id);
         let messenger = state.messenger.clone();
         let rid = req.request_id.clone();
         let iid = req.incident_id.clone();
@@ -176,99 +303,9 @@ async fn process_request(state: &Arc<AppState>, req: DisasterRequest) {
                 error!("SNS publish_match_exhausted failed: {}", e);
             }
         });
-        return;
     }
 
-    let volunteer = candidates
-        .iter()
-        .find(|v| v.last_lat.is_some() && v.last_lng.is_some())
-        .or_else(|| candidates.first());
-
-    let volunteer = match volunteer {
-        Some(v) => v,
-        None => return,
-    };
-
-    let now = Utc::now();
-    let new_match = Match {
-        match_id: format!("MATCH-{}", &Uuid::new_v4().to_string()[..8].to_uppercase()),
-        request_id: req.request_id.clone(),
-        volunteer_id: volunteer.volunteer_id.clone(),
-        status: "pending".to_string(),
-        matched_at: now,
-        incident_id: req.incident_id.clone(),
-        incident_type: Some(req.incident_type.clone()),
-        requester_email: requester_email.clone(),
-        requester_phone: requester_phone.clone(),
-    };
-
-    if let Err(e) = state.db.create_match(&new_match).await {
-        error!("[SQS] create_match failed: {}", e);
-        return;
-    }
-    if let Err(e) = state
-        .db
-        .update_volunteer_availability(&volunteer.volunteer_id, "busy")
-        .await
-    {
-        error!("[SQS] update_availability failed: {}", e);
-    }
-
-    let messenger = state.messenger.clone();
-    let mid = new_match.match_id.clone();
-    let rid = req.request_id.clone();
-    let vid = volunteer.volunteer_id.clone();
-    let iid = req.incident_id.clone();
-    tokio::spawn(async move {
-        if let Err(e) =
-            messenger.publish_match_status_changed(&mid, &rid, &vid, iid.as_deref(), "pending").await
-        {
-            error!("SNS publish failed: {}", e);
-        }
-    });
-
-    let (lat, lng) = match (task_lat, task_lng) {
-        (Some(tlat), Some(tlng)) => (tlat, tlng),
-        _ => match (volunteer.last_lat, volunteer.last_lng) {
-            (Some(vlat), Some(vlng)) => (vlat, vlng),
-            _ => (13.7563, 100.5018),
-        },
-    };
-
-    {
-        let nc = state.notification_client.clone();
-        let payload = NotificationPayload {
-            match_id: new_match.match_id.clone(),
-            task_id: req.request_id.clone(),
-            task_title: req.description.clone(),
-            incident_id: req.incident_id.clone(),
-            incident_type: req.incident_type.clone(),
-            urgency: req.urgency.clone(),
-            volunteers_needed: Some(req.volunteers_needed),
-            location_id: Some(volunteer.area.clone()),
-            location: Location { lat, lng },
-            volunteer: VolunteerInfo {
-                id: volunteer.volunteer_id.clone(),
-                name: volunteer.name.clone(),
-                email: volunteer.email.clone(),
-                phone: volunteer.phone.clone(),
-            },
-            victim: VictimInfo {
-                email: requester_email.clone(),
-                phone: requester_phone.clone(),
-            },
-        };
-        tokio::spawn(async move {
-            if let Err(e) = nc.send_notification(&payload).await {
-                error!("[SQS] RightCall notification failed: {}", e);
-            }
-        });
-    }
-
-    info!(
-        "[SQS] matched {} volunteer={} request_id={} incident_type={}",
-        new_match.match_id, volunteer.volunteer_id, req.request_id, req.incident_type
-    );
+    true
 }
 
 async fn delete_message(sqs: &SqsClient, queue_url: &str, receipt_handle: &str) {

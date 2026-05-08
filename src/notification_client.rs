@@ -1,7 +1,8 @@
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
-use log::{info, error};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use log::{info, warn, error};
 
 use crate::errors::AppError;
 
@@ -47,9 +48,82 @@ pub struct NotificationResponse {
     pub status: Option<String>,
 }
 
+// ── Circuit Breaker ───────────────────────────────────────────────────────────
+
+#[derive(Debug)]
+enum CircuitState {
+    /// Normal — requests pass through, tracking consecutive failures
+    Closed { failures: u32 },
+    /// Tripped — fail fast until reset_timeout elapses
+    Open { since: Instant },
+    /// One probe allowed to test if downstream recovered
+    HalfOpen,
+}
+
+struct CircuitBreaker {
+    state: CircuitState,
+    failure_threshold: u32,
+    reset_timeout: Duration,
+}
+
+impl CircuitBreaker {
+    fn new(failure_threshold: u32, reset_timeout: Duration) -> Self {
+        Self {
+            state: CircuitState::Closed { failures: 0 },
+            failure_threshold,
+            reset_timeout,
+        }
+    }
+
+    /// Returns true if a request should be allowed through.
+    /// Transitions Open → HalfOpen when reset_timeout elapses.
+    fn is_allowed(&mut self) -> bool {
+        if let CircuitState::Open { since } = &self.state {
+            if since.elapsed() >= self.reset_timeout {
+                info!("[CIRCUIT] reset timeout elapsed — transitioning to half-open");
+                self.state = CircuitState::HalfOpen;
+            }
+        }
+        !matches!(self.state, CircuitState::Open { .. })
+    }
+
+    fn on_success(&mut self) {
+        if !matches!(self.state, CircuitState::Closed { failures: 0 }) {
+            info!("[CIRCUIT] notification circuit closed — downstream recovered");
+        }
+        self.state = CircuitState::Closed { failures: 0 };
+    }
+
+    fn on_failure(&mut self) {
+        let should_open = match &mut self.state {
+            CircuitState::Closed { failures } => {
+                *failures += 1;
+                *failures >= self.failure_threshold
+            }
+            CircuitState::HalfOpen => true,
+            CircuitState::Open { .. } => false,
+        };
+        if should_open {
+            let reason = if matches!(self.state, CircuitState::HalfOpen) {
+                "half-open probe failed".to_string()
+            } else if let CircuitState::Closed { failures } = &self.state {
+                format!("{} consecutive failures", failures)
+            } else {
+                String::new()
+            };
+            warn!("[CIRCUIT] notification circuit OPEN — {}", reason);
+            self.state = CircuitState::Open { since: Instant::now() };
+        }
+    }
+}
+
+// ── NotificationClient ────────────────────────────────────────────────────────
+
 pub struct NotificationClient {
     client: Client,
     base_url: String,
+    /// Mutex is held only briefly (no await while locked) so std::sync is fine.
+    circuit: Mutex<CircuitBreaker>,
 }
 
 impl NotificationClient {
@@ -63,52 +137,134 @@ impl NotificationClient {
             .build()
             .expect("Failed to create HTTP client");
 
-        Self { client, base_url }
+        Self {
+            client,
+            base_url,
+            circuit: Mutex::new(CircuitBreaker::new(5, Duration::from_secs(30))),
+        }
     }
 
     pub async fn send_notification(
         &self,
         payload: &NotificationPayload,
     ) -> Result<NotificationResponse, AppError> {
+        // ── Circuit check (no await, lock released immediately) ───────────────
+        {
+            let mut cb = self.circuit.lock().unwrap();
+            if !cb.is_allowed() {
+                warn!(
+                    "[CIRCUIT] notification circuit OPEN — skipping match_id={}",
+                    payload.match_id
+                );
+                return Err(AppError::Internal("notification circuit open".to_string()));
+            }
+        }
+
         let url = format!("{}/v1/events/volunteer-match", self.base_url);
 
         info!(
             "[NOTIFICATION] sending | match_id={} volunteer={} victim={:?}",
-            payload.match_id,
-            payload.volunteer.id,
-            payload.victim.email
+            payload.match_id, payload.volunteer.id, payload.victim.email
         );
 
-        let response = self.client
+        // ── HTTP call ─────────────────────────────────────────────────────────
+        let result = self.client
             .post(&url)
             .header("Content-Type", "application/json")
             .json(payload)
             .send()
-            .await
-            .map_err(|e| {
-                error!("[NOTIFICATION] request failed: {}", e);
-                AppError::Internal(format!("Notification service error: {}", e))
-            })?;
+            .await;
 
-        if response.status().is_success() {
-            let result: NotificationResponse = response.json().await.unwrap_or(NotificationResponse {
-                message: None,
-                notification_id: None,
-                status: None,
-            });
-            info!(
-                "[NOTIFICATION] sent successfully | match_id={}",
-                payload.match_id
-            );
-            Ok(result)
-        } else {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            error!("[NOTIFICATION] failed | status={} error={}", status, error_text);
-            Err(AppError::Internal(format!(
-                "Notification service returned {}: {}",
-                status, error_text
-            )))
+        match result {
+            Err(e) => {
+                error!("[NOTIFICATION] request failed: {}", e);
+                self.circuit.lock().unwrap().on_failure();
+                Err(AppError::Internal(format!("Notification service error: {}", e)))
+            }
+            Ok(response) if response.status().is_success() => {
+                let body: NotificationResponse = response.json().await.unwrap_or(NotificationResponse {
+                    message: None,
+                    notification_id: None,
+                    status: None,
+                });
+                info!("[NOTIFICATION] sent successfully | match_id={}", payload.match_id);
+                self.circuit.lock().unwrap().on_success();
+                Ok(body)
+            }
+            Ok(response) => {
+                let status = response.status();
+                let error_text = response.text().await.unwrap_or_default();
+                error!("[NOTIFICATION] failed | status={} error={}", status, error_text);
+                self.circuit.lock().unwrap().on_failure();
+                Err(AppError::Internal(format!(
+                    "Notification service returned {}: {}",
+                    status, error_text
+                )))
+            }
         }
+    }
+}
+
+// ── Unit tests (CircuitBreaker only — no HTTP mocking needed) ─────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn circuit_starts_closed_and_allows_requests() {
+        let mut cb = CircuitBreaker::new(3, Duration::from_secs(30));
+        assert!(cb.is_allowed());
+    }
+
+    #[test]
+    fn circuit_opens_after_failure_threshold() {
+        let mut cb = CircuitBreaker::new(3, Duration::from_secs(30));
+        cb.on_failure();
+        cb.on_failure();
+        assert!(cb.is_allowed()); // still closed at 2
+        cb.on_failure();
+        assert!(!cb.is_allowed()); // open at 3
+    }
+
+    #[test]
+    fn circuit_transitions_to_half_open_after_timeout() {
+        let mut cb = CircuitBreaker::new(1, Duration::from_millis(10));
+        cb.on_failure();
+        assert!(!cb.is_allowed()); // open
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(cb.is_allowed()); // half-open
+        assert!(matches!(cb.state, CircuitState::HalfOpen));
+    }
+
+    #[test]
+    fn circuit_closes_on_success_from_half_open() {
+        let mut cb = CircuitBreaker::new(1, Duration::from_millis(10));
+        cb.on_failure();
+        std::thread::sleep(Duration::from_millis(20));
+        cb.is_allowed(); // trigger transition to HalfOpen
+        cb.on_success();
+        assert!(cb.is_allowed());
+        assert!(matches!(cb.state, CircuitState::Closed { failures: 0 }));
+    }
+
+    #[test]
+    fn circuit_reopens_when_half_open_probe_fails() {
+        let mut cb = CircuitBreaker::new(1, Duration::from_millis(10));
+        cb.on_failure();
+        std::thread::sleep(Duration::from_millis(20));
+        cb.is_allowed(); // → HalfOpen
+        cb.on_failure(); // probe failed
+        assert!(!cb.is_allowed()); // back to Open
+    }
+
+    #[test]
+    fn success_resets_failure_counter() {
+        let mut cb = CircuitBreaker::new(3, Duration::from_secs(30));
+        cb.on_failure();
+        cb.on_failure();
+        cb.on_success(); // reset
+        cb.on_failure(); // starts fresh
+        assert!(cb.is_allowed()); // still closed (only 1 failure after reset)
     }
 }

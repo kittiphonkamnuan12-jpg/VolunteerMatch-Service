@@ -11,7 +11,7 @@ use crate::notification_client::{NotificationPayload, Location, VolunteerInfo, V
 
 const RADIUS_STEPS_KM: &[f64] = &[50.0, 100.0, 200.0];
 
-fn haversine_km(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
+pub(crate) fn haversine_km(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
     let r = 6371.0_f64;
     let dlat = (lat2 - lat1).to_radians();
     let dlng = (lng2 - lng1).to_radians();
@@ -22,7 +22,7 @@ fn haversine_km(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
 
 /// เลือก volunteer ที่ใกล้ task ที่สุดภายใน radius_km
 /// ถ้า task หรือ volunteer ไม่มี GPS จะข้ามคนนั้น
-fn pick_volunteer_within<'a>(
+pub(crate) fn pick_volunteer_within<'a>(
     candidates: &'a [Volunteer],
     task_lat: Option<f64>,
     task_lng: Option<f64>,
@@ -42,7 +42,7 @@ fn pick_volunteer_within<'a>(
 
 /// ลอง radius steps (50→100→200km) แล้ว unlimited
 /// คืน (volunteer, note)
-fn pick_volunteer_with_expansion<'a>(
+pub(crate) fn pick_volunteer_with_expansion<'a>(
     candidates: &'a [Volunteer],
     task_lat: Option<f64>,
     task_lng: Option<f64>,
@@ -69,7 +69,7 @@ fn pick_volunteer_with_expansion<'a>(
 
 /// skill fallback: คืน skill subsets ที่ลดหลั่นลง
 /// เช่น [boat, rescue] → [[boat, rescue], [rescue], [first_aid]]
-fn skill_fallbacks(full_skills: &[String]) -> Vec<Vec<String>> {
+pub(crate) fn skill_fallbacks(full_skills: &[String]) -> Vec<Vec<String>> {
     let mut result = vec![full_skills.to_vec()];
     // ลอง subset ที่ตัดตัวแรกออกทีละตัว
     for i in 1..full_skills.len() {
@@ -110,152 +110,205 @@ pub async fn match_volunteer(
     if req.incident_type.trim().is_empty() {
         return Err(AppError::BadRequest("incident_type is required".to_string()));
     }
+    const KNOWN_TYPES: &[&str] = &["FLOOD", "FIRE", "EARTHQUAKE"];
+    if !KNOWN_TYPES.contains(&req.incident_type.to_uppercase().as_str()) {
+        return Err(AppError::BadRequest(format!(
+            "unknown incident_type '{}': must be one of FLOOD, FIRE, EARTHQUAKE",
+            req.incident_type
+        )));
+    }
     if req.volunteers_needed <= 0 {
         return Err(AppError::UnprocessableEntity(
             "task is not accepting volunteers (volunteers_needed <= 0)".to_string(),
         ));
     }
 
-    // Derive required_skills จาก incident_type
-    let required_skills = skills_for_incident_type(&req.incident_type);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async move {
+        let volunteers_needed = req.volunteers_needed as i32;
+        let required_skills = skills_for_incident_type(&req.incident_type);
+        let skill_sets = skill_fallbacks(&required_skills);
 
-    info!(
-        "[MATCH] request_id={} incident_id={:?} incident_type={} → required_skills={:?}",
-        request_id, req.incident_id, req.incident_type, required_skills
-    );
+        // How many active matches already exist for this request?
+        let active_count = state.db.count_active_matches_for_request(&request_id).await?;
 
-    // ── Radius expansion + Skill fallback ────────────────────────────────────
-    // ลำดับ: full skills @ 50km → 100km → 200km → unlimited
-    //        → partial skills @ 50km → 100km → 200km → unlimited
-    let skill_sets = skill_fallbacks(&required_skills);
-    // (volunteer, matched_skills, note)
-    let mut found: Option<(Volunteer, Vec<String>, String)> = None;
-    let mut idempotency_checked = false;
-
-    'outer: for (skill_idx, skills) in skill_sets.iter().enumerate() {
-        let candidates = state.db.list_available_volunteers(skills).await?;
-        if candidates.is_empty() {
-            continue;
+        // Already fully matched — return existing (covers both HTTP + SQS paths)
+        if active_count >= volunteers_needed as i64 {
+            let m = state.db.find_active_match_by_request_id(&request_id).await?
+                .ok_or_else(|| AppError::Internal("active match not found".to_string()))?;
+            let skills = m.incident_type.as_deref().map(skills_for_incident_type).unwrap_or_default();
+            return Ok(HttpResponse::Ok().json(MatchResponse {
+                match_id: m.match_id,
+                volunteer_id: m.volunteer_id,
+                required_skills: skills,
+                status: m.status,
+                matched_at: m.matched_at,
+                volunteers_needed,
+                volunteers_matched: active_count as i32,
+                note: Some("already fully matched".to_string()),
+            }));
         }
 
-        // Idempotency check — ทำครั้งเดียวเมื่อมี candidate ชุดแรก
-        if !idempotency_checked {
-            idempotency_checked = true;
-            for v in &candidates {
-                if let Some(m) = state
-                    .db
-                    .find_match_by_task_volunteer(&request_id, &v.volunteer_id)
-                    .await?
-                {
-                    info!("[MATCH] duplicate request, returning existing: {}", m.match_id);
-                    return Ok(HttpResponse::Ok().json(MatchResponse {
-                        match_id: m.match_id,
-                        volunteer_id: m.volunteer_id,
-                        required_skills: required_skills.clone(),
-                        status: m.status,
-                        matched_at: m.matched_at,
-                        note: Some("match already exists".to_string()),
-                    }));
+        let still_needed = volunteers_needed as i64 - active_count;
+        info!(
+            "[MATCH] request_id={} incident_type={} need {}/{} more volunteers",
+            request_id, req.incident_type, still_needed, volunteers_needed
+        );
+
+        // Exclude volunteers already active on this request
+        let mut exclude_ids = state.db.find_active_volunteer_ids_for_request(&request_id).await?;
+
+        let mut first_created: Option<Match> = None;
+        let mut first_note = String::new();
+        let mut newly_matched = 0i32;
+
+        for _ in 0..still_needed {
+            let mut picked: Option<(Volunteer, String)> = None;
+
+            'outer: for (skill_idx, skills) in skill_sets.iter().enumerate() {
+                let candidates = state.db
+                    .list_available_volunteers_excluding(skills, &exclude_ids).await?;
+                if candidates.is_empty() { continue; }
+
+                if let Some((v, radius_note)) = pick_volunteer_with_expansion(
+                    &candidates, req.task_lat, req.task_lng,
+                ) {
+                    let note = if skill_idx > 0 {
+                        let s = format!("skill fallback to {:?}", skills);
+                        if radius_note.is_empty() { s } else { format!("{}, {}", s, radius_note) }
+                    } else { radius_note };
+                    picked = Some((v.clone(), note));
+                    break 'outer;
                 }
             }
-        }
 
-        if let Some((v, radius_note)) = pick_volunteer_with_expansion(&candidates, req.task_lat, req.task_lng) {
-            let note = if skill_idx > 0 {
-                let skill_note = format!("skill fallback to {:?}", skills);
-                if radius_note.is_empty() { skill_note } else { format!("{}, {}", skill_note, radius_note) }
-            } else {
-                radius_note
+            let (volunteer, expansion_note) = match picked {
+                Some(p) => p,
+                None => break, // no more available volunteers
             };
-            found = Some((v.clone(), skills.clone(), note));
-            break 'outer;
-        }
-    }
 
-    let (volunteer, matched_skills, match_note) = found.ok_or_else(|| AppError::UnprocessableEntity(
-        "no available volunteers found (tried radius expansion up to 200km+ and skill fallback)".to_string(),
-    ))?;
+            let new_match = Match {
+                match_id: format!("MATCH-{}", &Uuid::new_v4().to_string()[..8].to_uppercase()),
+                request_id: request_id.clone(),
+                volunteer_id: volunteer.volunteer_id.clone(),
+                status: "pending".to_string(),
+                matched_at: Utc::now(),
+                incident_id: req.incident_id.clone(),
+                incident_type: Some(req.incident_type.clone()),
+                requester_email: req.requester_email.clone(),
+                requester_phone: req.requester_phone.clone(),
+                volunteers_needed,
+            };
 
-    // Create match record
-    let now = Utc::now();
-    let new_match = Match {
-        match_id: format!("MATCH-{}", &Uuid::new_v4().to_string()[..8].to_uppercase()),
-        request_id: request_id.clone(),
-        volunteer_id: volunteer.volunteer_id.clone(),
-        status: "pending".to_string(),
-        matched_at: now,
-        incident_id: req.incident_id.clone(),
-        incident_type: Some(req.incident_type.clone()),
-        requester_email: req.requester_email.clone(),
-        requester_phone: req.requester_phone.clone(),
-    };
+            state.db.create_match(&new_match).await?;
+            state.db.update_volunteer_availability(&volunteer.volunteer_id, "busy").await?;
+            exclude_ids.push(volunteer.volunteer_id.clone());
+            newly_matched += 1;
 
-    state.db.create_match(&new_match).await?;
-    state.db.update_volunteer_availability(&volunteer.volunteer_id, "busy").await?;
-
-    // Publish SNS event (async)
-    let messenger = state.messenger.clone();
-    let mid = new_match.match_id.clone();
-    let tid = request_id.clone();
-    let vid = volunteer.volunteer_id.clone();
-    let iid = req.incident_id.clone();
-    tokio::spawn(async move {
-        if let Err(e) = messenger.publish_match_status_changed(&mid, &tid, &vid, iid.as_deref(), "pending").await {
-            log::error!("SNS publish failed: {}", e);
-        }
-    });
-
-    // Send RightCall notification (async)
-    {
-        let notification_client = state.notification_client.clone();
-        let (lat, lng) = match (req.task_lat, req.task_lng) {
-            (Some(tlat), Some(tlng)) => (tlat, tlng),
-            _ => match (volunteer.last_lat, volunteer.last_lng) {
-                (Some(vlat), Some(vlng)) => (vlat, vlng),
-                _ => (13.7563, 100.5018),
+            if first_created.is_none() {
+                first_note = expansion_note;
+                first_created = Some(new_match.clone());
             }
-        };
-        let payload = NotificationPayload {
-            match_id: new_match.match_id.clone(),
-            task_id: request_id.clone(),
-            task_title: req.description.clone(),
-            incident_id: req.incident_id.clone(),
-            incident_type: req.incident_type.clone(),
-            urgency: None,
-            volunteers_needed: Some(req.volunteers_needed as i32),
-            location_id: Some(volunteer.area.clone()),
-            location: Location { lat, lng },
-            volunteer: VolunteerInfo {
-                id: volunteer.volunteer_id.clone(),
-                name: volunteer.name.clone(),
-                email: volunteer.email.clone(),
-                phone: volunteer.phone.clone(),
-            },
-            victim: VictimInfo {
-                email: req.requester_email.clone(),
-                phone: req.requester_phone.clone(),
-            },
-        };
-        tokio::spawn(async move {
-            if let Err(e) = notification_client.send_notification(&payload).await {
-                log::error!("RightCall notification failed: {}", e);
+
+            let messenger = state.messenger.clone();
+            let mid = new_match.match_id.clone();
+            let tid = request_id.clone();
+            let vid = volunteer.volunteer_id.clone();
+            let iid = req.incident_id.clone();
+            tokio::spawn(async move {
+                if let Err(e) = messenger
+                    .publish_match_status_changed(&mid, &tid, &vid, iid.as_deref(), "pending")
+                    .await { log::error!("SNS publish failed: {}", e); }
+            });
+
+            {
+                let nc = state.notification_client.clone();
+                let (lat, lng) = match (req.task_lat, req.task_lng) {
+                    (Some(a), Some(b)) => (a, b),
+                    _ => volunteer.last_lat.zip(volunteer.last_lng)
+                             .unwrap_or((13.7563, 100.5018)),
+                };
+                let payload = NotificationPayload {
+                    match_id: new_match.match_id.clone(),
+                    task_id: request_id.clone(),
+                    task_title: req.description.clone(),
+                    incident_id: req.incident_id.clone(),
+                    incident_type: req.incident_type.clone(),
+                    urgency: None,
+                    volunteers_needed: Some(volunteers_needed),
+                    location_id: Some(volunteer.area.clone()),
+                    location: Location { lat, lng },
+                    volunteer: VolunteerInfo {
+                        id: volunteer.volunteer_id.clone(),
+                        name: volunteer.name.clone(),
+                        email: volunteer.email.clone(),
+                        phone: volunteer.phone.clone(),
+                    },
+                    victim: VictimInfo {
+                        email: req.requester_email.clone(),
+                        phone: req.requester_phone.clone(),
+                    },
+                };
+                tokio::spawn(async move {
+                    if let Err(e) = nc.send_notification(&payload).await {
+                        log::error!("RightCall notification failed: {}", e);
+                    }
+                });
             }
-        });
-    }
+        }
 
-    info!(
-        "[MATCH] created: {} volunteer={} task={} skills={:?} note={}",
-        new_match.match_id, volunteer.volunteer_id, request_id, matched_skills, match_note
-    );
+        let total_matched = active_count as i32 + newly_matched;
 
-    Ok(HttpResponse::Created().json(MatchResponse {
-        match_id: new_match.match_id,
-        volunteer_id: volunteer.volunteer_id.clone(),
-        required_skills: matched_skills,
-        status: "pending".to_string(),
-        matched_at: now,
-        note: if match_note.is_empty() { None } else { Some(match_note) },
-    }))
+        let ret_match = if let Some(m) = first_created {
+            m
+        } else if active_count > 0 {
+            state.db.find_active_match_by_request_id(&request_id).await?
+                .ok_or_else(|| AppError::Internal("active match not found".to_string()))?
+        } else {
+            return Err(AppError::UnprocessableEntity(
+                "no available volunteers found (tried radius expansion and skill fallback)".to_string(),
+            ));
+        };
+
+        let note = {
+            let mut parts = Vec::new();
+            if !first_note.is_empty() { parts.push(first_note); }
+            if total_matched < volunteers_needed {
+                parts.push(format!("only {}/{} volunteers available", total_matched, volunteers_needed));
+            }
+            if parts.is_empty() { None } else { Some(parts.join("; ")) }
+        };
+
+        info!(
+            "[MATCH] {}/{} volunteers matched for request_id={}",
+            total_matched, volunteers_needed, request_id
+        );
+
+        if newly_matched > 0 {
+            Ok(HttpResponse::Created().json(MatchResponse {
+                match_id: ret_match.match_id,
+                volunteer_id: ret_match.volunteer_id,
+                required_skills,
+                status: ret_match.status,
+                matched_at: ret_match.matched_at,
+                volunteers_needed,
+                volunteers_matched: total_matched,
+                note,
+            }))
+        } else {
+            Ok(HttpResponse::Ok().json(MatchResponse {
+                match_id: ret_match.match_id,
+                volunteer_id: ret_match.volunteer_id,
+                required_skills,
+                status: ret_match.status,
+                matched_at: ret_match.matched_at,
+                volunteers_needed,
+                volunteers_matched: total_matched,
+                note,
+            }))
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err(AppError::Internal("match timed out — try again".to_string())))
 }
 
 #[utoipa::path(
@@ -299,14 +352,16 @@ pub async fn update_match_status(
         return Err(AppError::NotFound(format!("match {} not found for request {}", match_id, request_id)));
     }
 
-    match existing.status.as_str() {
-        "completed" | "declined" => {
-            return Err(AppError::BadRequest(format!(
-                "cannot change status from {} to {}",
-                existing.status, new_status
-            )));
-        }
-        _ => {}
+    let allowed = matches!(
+        (existing.status.as_str(), new_status.as_str()),
+        ("pending", "accepted") | ("pending", "declined") |
+        ("accepted", "completed") | ("accepted", "declined")
+    );
+    if !allowed {
+        return Err(AppError::BadRequest(format!(
+            "cannot transition status from '{}' to '{}'",
+            existing.status, new_status
+        )));
     }
 
     state.db.update_match_status(&match_id, &new_status).await?;
@@ -375,125 +430,157 @@ pub async fn update_match_status(
         let iid = existing.incident_id.clone();
         let req_email = existing.requester_email.clone();
         let req_phone = existing.requester_phone.clone();
+        let vol_needed = existing.volunteers_needed;
 
         tokio::spawn(async move {
+            let active_count = match state_clone.db.count_active_matches_for_request(&req_id).await {
+                Ok(n) => n,
+                Err(e) => { log::error!("[REMATCH] count_active_matches failed: {}", e); return; }
+            };
+
+            if active_count >= vol_needed as i64 {
+                log::info!(
+                    "[REMATCH] request_id={} already fully matched ({}/{}), no rematch needed",
+                    req_id, active_count, vol_needed
+                );
+                return;
+            }
+
+            let still_needed = vol_needed as i64 - active_count;
+
             let declined_ids = match state_clone.db.find_declined_volunteer_ids(&req_id).await {
                 Ok(ids) => ids,
-                Err(e) => {
-                    log::error!("[REMATCH] cannot get declined ids: {}", e);
-                    return;
-                }
+                Err(e) => { log::error!("[REMATCH] find_declined_ids failed: {}", e); return; }
             };
+
+            let active_ids = match state_clone.db.find_active_volunteer_ids_for_request(&req_id).await {
+                Ok(ids) => ids,
+                Err(e) => { log::error!("[REMATCH] find_active_ids failed: {}", e); return; }
+            };
+
+            let mut exclude_ids: Vec<String> = declined_ids.into_iter().chain(active_ids).collect();
 
             let required_skills = skills_for_incident_type(&itype);
+            let skill_sets = skill_fallbacks(&required_skills);
+            let mut newly_matched = 0i32;
 
-            let candidates = match state_clone.db
-                .list_available_volunteers_excluding(&required_skills, &declined_ids)
-                .await
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    log::error!("[REMATCH] cannot list volunteers: {}", e);
+            for _ in 0..still_needed {
+                let mut picked: Option<Volunteer> = None;
+
+                for skills in &skill_sets {
+                    let candidates = match state_clone.db
+                        .list_available_volunteers_excluding(skills, &exclude_ids).await
+                    {
+                        Ok(c) => c,
+                        Err(e) => { log::error!("[REMATCH] list_available_volunteers failed: {}", e); return; }
+                    };
+                    if candidates.is_empty() { continue; }
+
+                    if let Some((v, _)) = pick_volunteer_with_expansion(&candidates, None, None) {
+                        picked = Some(v.clone());
+                        break;
+                    }
+                }
+
+                let volunteer = match picked {
+                    Some(v) => v,
+                    None => break,
+                };
+
+                let now = Utc::now();
+                let new_match = Match {
+                    match_id: format!("MATCH-{}", &Uuid::new_v4().to_string()[..8].to_uppercase()),
+                    request_id: req_id.clone(),
+                    volunteer_id: volunteer.volunteer_id.clone(),
+                    status: "pending".to_string(),
+                    matched_at: now,
+                    incident_id: iid.clone(),
+                    incident_type: Some(itype.clone()),
+                    requester_email: req_email.clone(),
+                    requester_phone: req_phone.clone(),
+                    volunteers_needed: vol_needed,
+                };
+
+                if let Err(e) = state_clone.db.create_match(&new_match).await {
+                    log::error!("[REMATCH] create_match failed: {}", e);
                     return;
                 }
-            };
+                if let Err(e) = state_clone.db.update_volunteer_availability(&volunteer.volunteer_id, "busy").await {
+                    log::error!("[REMATCH] update_availability failed: {}", e);
+                }
 
-            if candidates.is_empty() {
-                log::warn!("[REMATCH] request_id={} — no more volunteers, exhausted", req_id);
+                exclude_ids.push(volunteer.volunteer_id.clone());
+                newly_matched += 1;
+
+                {
+                    let messenger = state_clone.messenger.clone();
+                    let mid = new_match.match_id.clone();
+                    let rid = req_id.clone();
+                    let vid = volunteer.volunteer_id.clone();
+                    let iid2 = iid.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = messenger
+                            .publish_match_status_changed(&mid, &rid, &vid, iid2.as_deref(), "pending")
+                            .await
+                        {
+                            log::error!("SNS publish failed: {}", e);
+                        }
+                    });
+                }
+
+                {
+                    let notification_client = state_clone.notification_client.clone();
+                    let (lat, lng) = match (volunteer.last_lat, volunteer.last_lng) {
+                        (Some(vlat), Some(vlng)) => (vlat, vlng),
+                        _ => (13.7563, 100.5018),
+                    };
+                    let payload = NotificationPayload {
+                        match_id: new_match.match_id.clone(),
+                        task_id: req_id.clone(),
+                        task_title: None,
+                        incident_id: iid.clone(),
+                        incident_type: itype.clone(),
+                        urgency: None,
+                        volunteers_needed: Some(vol_needed),
+                        location_id: Some(volunteer.area.clone()),
+                        location: Location { lat, lng },
+                        volunteer: VolunteerInfo {
+                            id: volunteer.volunteer_id.clone(),
+                            name: volunteer.name.clone(),
+                            email: volunteer.email.clone(),
+                            phone: volunteer.phone.clone(),
+                        },
+                        victim: VictimInfo {
+                            email: req_email.clone(),
+                            phone: req_phone.clone(),
+                        },
+                    };
+                    tokio::spawn(async move {
+                        if let Err(e) = notification_client.send_notification(&payload).await {
+                            log::error!("[REMATCH] RightCall notification failed: {}", e);
+                        }
+                    });
+                }
+
+                log::info!(
+                    "[REMATCH] request_id={} → new match {} volunteer={}",
+                    req_id, new_match.match_id, volunteer.volunteer_id
+                );
+            }
+
+            if newly_matched == 0 {
+                log::warn!("[REMATCH] request_id={} — no volunteers available, exhausted", req_id);
                 let messenger = state_clone.messenger.clone();
                 let r = req_id.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = messenger.publish_match_exhausted(&r, iid.as_deref(), "no_available_volunteers").await {
+                    if let Err(e) = messenger
+                        .publish_match_exhausted(&r, iid.as_deref(), "no_available_volunteers")
+                        .await
+                    {
                         log::error!("SNS publish_match_exhausted failed: {}", e);
                     }
                 });
-                return;
             }
-
-            // หา volunteer ที่ใกล้สุด (ใช้ GPS จาก match เดิมไม่ได้ ต้องส่งมาใหม่)
-            // ใช้ pick_volunteer แต่ไม่รู้ task GPS ตอน re-match
-            // เลือกคนแรกที่มี GPS (best effort)
-            let volunteer = candidates.iter()
-                .find(|v| v.last_lat.is_some() && v.last_lng.is_some())
-                .or_else(|| candidates.first());
-
-            let volunteer = match volunteer {
-                Some(v) => v,
-                None => return,
-            };
-
-            let now = Utc::now();
-            let new_match = Match {
-                match_id: format!("MATCH-{}", &Uuid::new_v4().to_string()[..8].to_uppercase()),
-                request_id: req_id.clone(),
-                volunteer_id: volunteer.volunteer_id.clone(),
-                status: "pending".to_string(),
-                matched_at: now,
-                incident_id: iid.clone(),
-                incident_type: Some(itype.clone()),
-                requester_email: req_email.clone(),
-                requester_phone: req_phone.clone(),
-            };
-
-            if let Err(e) = state_clone.db.create_match(&new_match).await {
-                log::error!("[REMATCH] create_match failed: {}", e);
-                return;
-            }
-            if let Err(e) = state_clone.db.update_volunteer_availability(&volunteer.volunteer_id, "busy").await {
-                log::error!("[REMATCH] update_availability failed: {}", e);
-            }
-
-            // SNS
-            let messenger = state_clone.messenger.clone();
-            let mid = new_match.match_id.clone();
-            let rid = req_id.clone();
-            let vid = volunteer.volunteer_id.clone();
-            let iid2 = iid.clone();
-            tokio::spawn(async move {
-                if let Err(e) = messenger.publish_match_status_changed(&mid, &rid, &vid, iid2.as_deref(), "pending").await {
-                    log::error!("SNS publish failed: {}", e);
-                }
-            });
-
-            // RightCall notification ไปหา volunteer ใหม่
-            {
-                let notification_client = state_clone.notification_client.clone();
-                let (lat, lng) = match (volunteer.last_lat, volunteer.last_lng) {
-                    (Some(vlat), Some(vlng)) => (vlat, vlng),
-                    _ => (13.7563, 100.5018),
-                };
-                let payload = NotificationPayload {
-                    match_id: new_match.match_id.clone(),
-                    task_id: req_id.clone(),
-                    task_title: None,
-                    incident_id: iid.clone(),
-                    incident_type: itype.clone(),
-                    urgency: None,
-                    volunteers_needed: None,
-                    location_id: Some(volunteer.area.clone()),
-                    location: Location { lat, lng },
-                    volunteer: VolunteerInfo {
-                        id: volunteer.volunteer_id.clone(),
-                        name: volunteer.name.clone(),
-                        email: volunteer.email.clone(),
-                        phone: volunteer.phone.clone(),
-                    },
-                    victim: VictimInfo {
-                        email: req_email.clone(),
-                        phone: req_phone.clone(),
-                    },
-                };
-                tokio::spawn(async move {
-                    if let Err(e) = notification_client.send_notification(&payload).await {
-                        log::error!("[REMATCH] RightCall notification failed: {}", e);
-                    }
-                });
-            }
-
-            log::info!(
-                "[REMATCH] request_id={} → new match {} volunteer={}",
-                req_id, new_match.match_id, volunteer.volunteer_id
-            );
         });
     }
 
@@ -502,12 +589,16 @@ pub async fn update_match_status(
         .map(skills_for_incident_type)
         .unwrap_or_else(|| vec!["first_aid".to_string()]);
 
+    let active_count_after = state.db.count_active_matches_for_request(&request_id).await.unwrap_or(0);
+
     Ok(HttpResponse::Ok().json(MatchResponse {
         match_id,
         volunteer_id: existing.volunteer_id,
         required_skills,
         status: new_status,
         matched_at: existing.matched_at,
+        volunteers_needed: existing.volunteers_needed,
+        volunteers_matched: active_count_after as i32,
         note: None,
     }))
 }
@@ -545,6 +636,27 @@ mod tests {
                 "request_id": "REQ-00000001",
                 "incident_id": "INC-001",
                 "incident_type": "",
+                "volunteers_needed": 2
+            }))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[actix_web::test]
+    async fn match_unknown_incident_type_returns_400() {
+        let app = test::init_service(
+            App::new()
+                .app_data(make_state(MockDb::new()))
+                .service(match_volunteer),
+        ).await;
+
+        let req = test::TestRequest::post()
+            .uri("/tasks/REQ-00000001/match")
+            .set_json(&serde_json::json!({
+                "request_id": "REQ-00000001",
+                "incident_id": "INC-001",
+                "incident_type": "TSUNAMI",
                 "volunteers_needed": 2
             }))
             .to_request();
@@ -741,6 +853,7 @@ mod tests {
             incident_type: Some("FLOOD".to_string()),
             requester_email: None,
             requester_phone: None,
+            volunteers_needed: 1,
         };
 
         let db = MockDb::new()
@@ -780,6 +893,7 @@ mod tests {
             incident_type: None,
             requester_email: None,
             requester_phone: None,
+            volunteers_needed: 1,
         };
         let db = MockDb::new().with_volunteer(vol).with_match(existing);
         let app = test::init_service(
@@ -790,13 +904,20 @@ mod tests {
 
         let req = test::TestRequest::post()
             .uri("/tasks/REQ-00000001/match")
-            .set_json(&match_request())
+            .set_json(&serde_json::json!({
+                "request_id": "REQ-00000001",
+                "incident_id": "INC-001",
+                "incident_type": "FLOOD",
+                "task_lat": 13.7563,
+                "task_lng": 100.5018,
+                "volunteers_needed": 1
+            }))
             .to_request();
         let resp = test::call_service(&app, req).await;
         assert_eq!(resp.status(), StatusCode::OK);
 
         let body: serde_json::Value = test::read_body_json(resp).await;
         assert_eq!(body["match_id"], "MATCH-ABCD1234");
-        assert_eq!(body["note"], "match already exists");
+        assert_eq!(body["note"], "already fully matched");
     }
 }

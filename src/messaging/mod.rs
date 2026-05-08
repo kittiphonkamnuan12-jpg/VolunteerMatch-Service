@@ -126,6 +126,7 @@ impl MessengerTrait for Messenger {
             "volunteer_id": volunteer_id,
             "incident_id": incident_id,
             "status": status,
+            "source_service": "volunteer-match",
             "timestamp": now,
         });
 

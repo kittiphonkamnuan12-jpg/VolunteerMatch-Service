@@ -19,6 +19,7 @@ mod messaging;
 mod models;
 mod notification_client;
 mod sqs_consumer;
+mod sqs_status_consumer;
 
 use db::{Db, DbRepository};
 use messaging::{Messenger, MessengerTrait};
@@ -91,6 +92,7 @@ async fn main() -> std::io::Result<()> {
 
     let pool = PgPoolOptions::new()
         .max_connections(10)
+        .acquire_timeout(Duration::from_secs(5))
         .connect(&database_url)
         .await
         .expect("Failed to connect to Postgres");
@@ -122,8 +124,6 @@ async fn main() -> std::io::Result<()> {
         .timeout_config(sqs_timeout_config)
         .load()
         .await;
-    let sqs_client = aws_sdk_sqs::Client::new(&sqs_aws_cfg);
-
     let db: Arc<dyn DbRepository> = Arc::new(Db::new(pool));
     let messenger: Arc<dyn MessengerTrait> = Arc::new(Messenger::new(sns_client));
 
@@ -143,18 +143,34 @@ async fn main() -> std::io::Result<()> {
         notification_client: Arc::clone(&notification_client),
     });
 
-    // Spawn SQS consumer if queue URL is configured
+    // Spawn SQS consumer for new disaster requests
     let sqs_queue_url = std::env::var("SQS_QUEUE_URL")
         .ok()
         .filter(|s| !s.trim().is_empty());
     if let Some(queue_url) = sqs_queue_url {
         let consumer_state = Arc::clone(&app_state);
+        let consumer_sqs = aws_sdk_sqs::Client::new(&sqs_aws_cfg);
         let consumer_sns = aws_sdk_sns::Client::new(&sqs_aws_cfg);
         tokio::spawn(async move {
-            sqs_consumer::run(sqs_client, consumer_sns, queue_url, consumer_state).await;
+            sqs_consumer::run(consumer_sqs, consumer_sns, queue_url, consumer_state).await;
         });
     } else {
-        info!("[SQS] SQS_QUEUE_URL not set — consumer disabled");
+        info!("[SQS] SQS_QUEUE_URL not set — disaster-request consumer disabled");
+    }
+
+    // Spawn SQS consumer for volunteer status updates (raw message, no SNS envelope)
+    // Queue: arn:aws:sqs:us-east-1:533266968147:update-status-volunteers
+    let sqs_status_queue_url = std::env::var("SQS_STATUS_UPDATE_QUEUE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    if let Some(queue_url) = sqs_status_queue_url {
+        let consumer_state = Arc::clone(&app_state);
+        let consumer_sqs = aws_sdk_sqs::Client::new(&sqs_aws_cfg);
+        tokio::spawn(async move {
+            sqs_status_consumer::run(consumer_sqs, queue_url, consumer_state).await;
+        });
+    } else {
+        info!("[STATUS-SQS] SQS_STATUS_UPDATE_QUEUE_URL not set — status-update consumer disabled");
     }
 
     let host = std::env::var("HOST").unwrap_or("0.0.0.0".to_string());

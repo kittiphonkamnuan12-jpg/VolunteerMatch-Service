@@ -79,10 +79,10 @@ impl DbRepository for MockDb {
         availability: &str,
     ) -> Result<(), AppError> {
         let mut vols = self.volunteers.lock().unwrap();
-        if let Some(v) = vols.get_mut(volunteer_id) {
-            v.availability = availability.to_string();
+        match vols.get_mut(volunteer_id) {
+            Some(v) => { v.availability = availability.to_string(); Ok(()) }
+            None => Err(AppError::NotFound(format!("volunteer {} not found", volunteer_id))),
         }
-        Ok(())
     }
 
     async fn list_available_volunteers(
@@ -134,6 +134,34 @@ impl DbRepository for MockDb {
     async fn find_match_by_id(&self, match_id: &str) -> Result<Option<Match>, AppError> {
         let matches = self.matches.lock().unwrap();
         Ok(matches.iter().find(|m| m.match_id == match_id).cloned())
+    }
+
+    async fn has_active_match(&self, request_id: &str) -> Result<bool, AppError> {
+        let matches = self.matches.lock().unwrap();
+        Ok(matches.iter().any(|m| m.request_id == request_id && (m.status == "pending" || m.status == "accepted")))
+    }
+
+    async fn find_active_match_by_request_id(&self, request_id: &str) -> Result<Option<Match>, AppError> {
+        let matches = self.matches.lock().unwrap();
+        Ok(matches.iter()
+            .filter(|m| m.request_id == request_id && (m.status == "pending" || m.status == "accepted"))
+            .last()
+            .cloned())
+    }
+
+    async fn count_active_matches_for_request(&self, request_id: &str) -> Result<i64, AppError> {
+        let matches = self.matches.lock().unwrap();
+        Ok(matches.iter()
+            .filter(|m| m.request_id == request_id && (m.status == "pending" || m.status == "accepted"))
+            .count() as i64)
+    }
+
+    async fn find_active_volunteer_ids_for_request(&self, request_id: &str) -> Result<Vec<String>, AppError> {
+        let matches = self.matches.lock().unwrap();
+        Ok(matches.iter()
+            .filter(|m| m.request_id == request_id && (m.status == "pending" || m.status == "accepted"))
+            .map(|m| m.volunteer_id.clone())
+            .collect())
     }
 
     async fn update_match_status(&self, match_id: &str, status: &str) -> Result<(), AppError> {

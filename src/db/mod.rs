@@ -40,6 +40,10 @@ pub trait DbRepository: Send + Sync {
         volunteer_id: &str,
     ) -> Result<Option<Match>, AppError>;
     async fn find_match_by_id(&self, match_id: &str) -> Result<Option<Match>, AppError>;
+    async fn has_active_match(&self, request_id: &str) -> Result<bool, AppError>;
+    async fn find_active_match_by_request_id(&self, request_id: &str) -> Result<Option<Match>, AppError>;
+    async fn count_active_matches_for_request(&self, request_id: &str) -> Result<i64, AppError>;
+    async fn find_active_volunteer_ids_for_request(&self, request_id: &str) -> Result<Vec<String>, AppError>;
     async fn update_match_status(&self, match_id: &str, status: &str) -> Result<(), AppError>;
     /// ดึง volunteer_id ทั้งหมดที่ declined สำหรับ request นี้
     async fn find_declined_volunteer_ids(&self, request_id: &str) -> Result<Vec<String>, AppError>;
@@ -120,8 +124,8 @@ impl DbRepository for Db {
         .rows_affected();
 
         if rows == 0 {
-            return Err(AppError::NotFound(format!(
-                "volunteer {} not found",
+            return Err(AppError::Conflict(format!(
+                "location update rejected — stale or duplicate timestamp for volunteer {}",
                 volunteer_id
             )));
         }
@@ -133,12 +137,16 @@ impl DbRepository for Db {
         volunteer_id: &str,
         availability: &str,
     ) -> Result<(), AppError> {
-        sqlx::query("UPDATE volunteers SET availability = $1 WHERE volunteer_id = $2")
+        let rows = sqlx::query("UPDATE volunteers SET availability = $1 WHERE volunteer_id = $2")
             .bind(availability)
             .bind(volunteer_id)
             .execute(&self.pool)
             .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+            .map_err(|e| AppError::Internal(e.to_string()))?
+            .rows_affected();
+        if rows == 0 {
+            return Err(AppError::NotFound(format!("volunteer {} not found", volunteer_id)));
+        }
         Ok(())
     }
 
@@ -189,8 +197,8 @@ impl DbRepository for Db {
         sqlx::query(
             "INSERT INTO matches \
              (match_id, request_id, volunteer_id, status, matched_at, \
-              incident_id, incident_type, requester_email, requester_phone) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+              incident_id, incident_type, requester_email, requester_phone, volunteers_needed) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(&m.match_id)
         .bind(&m.request_id)
@@ -201,6 +209,7 @@ impl DbRepository for Db {
         .bind(&m.incident_type)
         .bind(&m.requester_email)
         .bind(&m.requester_phone)
+        .bind(m.volunteers_needed)
         .execute(&self.pool)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -214,7 +223,7 @@ impl DbRepository for Db {
     ) -> Result<Option<Match>, AppError> {
         sqlx::query_as::<_, Match>(
             "SELECT match_id, request_id, volunteer_id, status, matched_at, \
-             incident_id, incident_type, requester_email, requester_phone \
+             incident_id, incident_type, requester_email, requester_phone, volunteers_needed \
              FROM matches WHERE request_id = $1 AND volunteer_id = $2 LIMIT 1",
         )
         .bind(request_id)
@@ -227,13 +236,59 @@ impl DbRepository for Db {
     async fn find_match_by_id(&self, match_id: &str) -> Result<Option<Match>, AppError> {
         sqlx::query_as::<_, Match>(
             "SELECT match_id, request_id, volunteer_id, status, matched_at, \
-             incident_id, incident_type, requester_email, requester_phone \
+             incident_id, incident_type, requester_email, requester_phone, volunteers_needed \
              FROM matches WHERE match_id = $1",
         )
         .bind(match_id)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))
+    }
+
+    async fn has_active_match(&self, request_id: &str) -> Result<bool, AppError> {
+        let row: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM matches WHERE request_id = $1 AND status IN ('pending', 'accepted')",
+        )
+        .bind(request_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(row.0 > 0)
+    }
+
+    async fn find_active_match_by_request_id(&self, request_id: &str) -> Result<Option<Match>, AppError> {
+        sqlx::query_as::<_, Match>(
+            "SELECT match_id, request_id, volunteer_id, status, matched_at, \
+             incident_id, incident_type, requester_email, requester_phone, volunteers_needed \
+             FROM matches WHERE request_id = $1 AND status IN ('pending', 'accepted') \
+             ORDER BY matched_at DESC LIMIT 1",
+        )
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))
+    }
+
+    async fn count_active_matches_for_request(&self, request_id: &str) -> Result<i64, AppError> {
+        let row: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM matches WHERE request_id = $1 AND status IN ('pending', 'accepted')",
+        )
+        .bind(request_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(row.0)
+    }
+
+    async fn find_active_volunteer_ids_for_request(&self, request_id: &str) -> Result<Vec<String>, AppError> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT volunteer_id FROM matches WHERE request_id = $1 AND status IN ('pending', 'accepted')",
+        )
+        .bind(request_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(rows.into_iter().map(|(id,)| id).collect())
     }
 
     async fn update_match_status(&self, match_id: &str, status: &str) -> Result<(), AppError> {
@@ -275,7 +330,7 @@ impl DbRepository for Db {
     async fn list_matches(&self) -> Result<Vec<Match>, AppError> {
         sqlx::query_as::<_, Match>(
             "SELECT match_id, request_id, volunteer_id, status, matched_at, \
-             incident_id, incident_type, requester_email, requester_phone \
+             incident_id, incident_type, requester_email, requester_phone, volunteers_needed \
              FROM matches ORDER BY matched_at DESC",
         )
         .fetch_all(&self.pool)
