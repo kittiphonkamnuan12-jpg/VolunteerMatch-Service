@@ -209,6 +209,7 @@ function MatchesTab() {
   const [error, setError] = useState<string | null>(null);
   const [updating, setUpdating] = useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [resetting, setResetting] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -225,12 +226,14 @@ function MatchesTab() {
 
   useEffect(() => { load(); }, [load]);
 
-  async function markCompleted(m: Match) {
+  async function changeStatus(m: Match, status: string) {
     setUpdating(m.match_id);
     try {
-      await matchApi.updateStatus(m.request_id, m.match_id, "completed");
+      await matchApi.updateStatus(m.request_id, m.match_id, status);
       setMatches((prev) =>
-        prev.map((x) => x.match_id === m.match_id ? { ...x, status: "completed" } : x)
+        prev.map((x) =>
+          x.match_id === m.match_id ? { ...x, status: status as Match["status"] } : x
+        )
       );
     } catch (e) {
       alert(e instanceof Error ? e.message : "อัปเดตไม่สำเร็จ");
@@ -242,6 +245,22 @@ function MatchesTab() {
   function handleMatchCreated(m: MatchResponse) {
     setDialogOpen(false);
     load();
+  }
+
+  async function handleReset() {
+    if (!confirm("ยืนยันการ Reset?\n\n• ลบการจับคู่ทั้งหมด\n• ตั้งอาสาสมัครทุกคนให้ว่าง\n\nการกระทำนี้ไม่สามารถยกเลิกได้")) return;
+    setResetting(true);
+    try {
+      const res = await fetch("/api/admin/reset", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? "Reset ไม่สำเร็จ");
+      await load();
+      alert(`Reset สำเร็จ\n• ลบการจับคู่: ${data.deleted_matches} รายการ\n• อาสาสมัครว่าง: ${data.volunteers_reset} คน`);
+    } catch (e) {
+      alert(e instanceof Error ? e.message : "เกิดข้อผิดพลาด");
+    } finally {
+      setResetting(false);
+    }
   }
 
   const byStatus = (s: string) => matches.filter((m) => m.status === s).length;
@@ -271,6 +290,14 @@ function MatchesTab() {
         <Button variant="outline" onClick={load} disabled={loading}>
           {loading ? "กำลังโหลด…" : "รีเฟรช"}
         </Button>
+        <Button
+          variant="outline"
+          className="ml-auto border-red-500/40 text-red-400 hover:bg-red-500/10 hover:border-red-500/70"
+          onClick={handleReset}
+          disabled={resetting || loading}
+        >
+          {resetting ? "กำลัง Reset…" : "🗑 Reset ทั้งหมด"}
+        </Button>
       </div>
 
       {error && <p className="text-sm text-destructive">{error}</p>}
@@ -299,7 +326,7 @@ function MatchesTab() {
                   <TableHead>ทักษะที่ต้องการ</TableHead>
                   <TableHead>เวลา</TableHead>
                   <TableHead>สถานะ</TableHead>
-                  <TableHead>เสร็จงาน</TableHead>
+                  <TableHead>ดำเนินการ</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -335,11 +362,31 @@ function MatchesTab() {
                       <MatchStatusBadge status={m.status} />
                     </TableCell>
                     <TableCell>
-                      {m.status === "accepted" ? (
+                      {m.status === "pending" ? (
+                        <div className="flex gap-1.5">
+                          <Button
+                            size="sm"
+                            className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs"
+                            disabled={updating === m.match_id}
+                            onClick={() => changeStatus(m, "accepted")}
+                          >
+                            {updating === m.match_id ? "…" : "✓ รับ"}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="border-red-500/30 text-red-400 hover:bg-red-500/10 text-xs"
+                            disabled={updating === m.match_id}
+                            onClick={() => changeStatus(m, "declined")}
+                          >
+                            {updating === m.match_id ? "…" : "✕ ปฏิเสธ"}
+                          </Button>
+                        </div>
+                      ) : m.status === "accepted" ? (
                         <Button
                           size="sm"
                           disabled={updating === m.match_id}
-                          onClick={() => markCompleted(m)}
+                          onClick={() => changeStatus(m, "completed")}
                           className="text-xs"
                         >
                           {updating === m.match_id ? "กำลังอัปเดต…" : "✓ เสร็จงาน"}

@@ -1,11 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useCallback, useEffect } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import {
   Table,
   TableBody,
@@ -17,28 +16,73 @@ import {
 import { RegisterVolunteerDialog } from "@/components/register-volunteer-dialog";
 import { volunteerApi, type Volunteer } from "@/lib/api";
 
-export default function VolunteersPage() {
-  const [volunteerId, setVolunteerId] = useState("");
-  const [volunteer, setVolunteer] = useState<Volunteer | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [registerOpen, setRegisterOpen] = useState(false);
+function AvailabilityBadge({ status }: { status: string }) {
+  if (status === "available") {
+    return (
+      <Badge className="bg-emerald-500/15 text-emerald-400">พร้อมรับงาน</Badge>
+    );
+  }
+  return (
+    <Badge className="bg-amber-500/15 text-amber-400">กำลังปฏิบัติงาน</Badge>
+  );
+}
 
-  async function handleLookup(e: React.FormEvent) {
-    e.preventDefault();
-    if (!volunteerId.trim()) return;
+export default function VolunteersPage() {
+  const [volunteers, setVolunteers] = useState<Volunteer[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [updating, setUpdating] = useState<string | null>(null);
+  const [registerOpen, setRegisterOpen] = useState(false);
+  const [search, setSearch] = useState("");
+
+  const load = useCallback(async () => {
     setLoading(true);
     setError(null);
-    setVolunteer(null);
     try {
-      const data = await volunteerApi.getProfile(volunteerId.trim());
-      setVolunteer(data);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "ไม่พบอาสาสมัคร");
+      const data = await volunteerApi.list();
+      setVolunteers(data);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "โหลดข้อมูลไม่สำเร็จ");
     } finally {
       setLoading(false);
     }
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  async function toggleAvailability(v: Volunteer) {
+    setUpdating(v.volunteer_id);
+    const next = v.availability === "available" ? "busy" : "available";
+    try {
+      await volunteerApi.updateAvailability(v.volunteer_id, next);
+      setVolunteers((prev) =>
+        prev.map((vol) =>
+          vol.volunteer_id === v.volunteer_id
+            ? { ...vol, availability: next }
+            : vol
+        )
+      );
+    } catch (e) {
+      alert(e instanceof Error ? e.message : "อัปเดตไม่สำเร็จ");
+    } finally {
+      setUpdating(null);
+    }
   }
+
+  const available = volunteers.filter((v) => v.availability === "available").length;
+
+  const filtered = search.trim()
+    ? volunteers.filter(
+        (v) =>
+          v.name.toLowerCase().includes(search.toLowerCase()) ||
+          v.volunteer_id.toLowerCase().includes(search.toLowerCase()) ||
+          v.phone.includes(search) ||
+          v.area.toLowerCase().includes(search.toLowerCase()) ||
+          v.skills.some((s) => s.toLowerCase().includes(search.toLowerCase()))
+      )
+    : volunteers;
 
   return (
     <>
@@ -46,134 +90,157 @@ export default function VolunteersPage() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">อาสาสมัคร</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            ค้นหาและดูโปรไฟล์อาสาสมัคร
+            ดูและจัดการอาสาสมัครทั้งหมดในระบบ
           </p>
         </div>
-        <Button onClick={() => setRegisterOpen(true)}>+ ลงทะเบียนใหม่</Button>
+        <div className="flex gap-2">
+          <Button variant="outline" onClick={load} disabled={loading}>
+            {loading ? "กำลังโหลด…" : "รีเฟรช"}
+          </Button>
+          <Button onClick={() => setRegisterOpen(true)}>+ ลงทะเบียนใหม่</Button>
+        </div>
       </div>
 
-      {/* Lookup card */}
-      <Card className="mb-6">
-        <CardHeader>
-          <CardTitle className="text-base">ค้นหาอาสาสมัคร</CardTitle>
+      {/* Summary */}
+      <div className="mb-4 grid grid-cols-3 gap-3">
+        <Card>
+          <CardContent className="pt-4">
+            <p className="text-xs text-muted-foreground">ทั้งหมด</p>
+            <p className="text-2xl font-bold">{volunteers.length}</p>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="pt-4">
+            <p className="text-xs text-muted-foreground">พร้อมรับงาน</p>
+            <p className="text-2xl font-bold text-emerald-400">{available}</p>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="pt-4">
+            <p className="text-xs text-muted-foreground">กำลังปฏิบัติงาน</p>
+            <p className="text-2xl font-bold text-amber-400">
+              {volunteers.length - available}
+            </p>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Search */}
+      <div className="mb-4">
+        <Input
+          placeholder="ค้นหาด้วย ชื่อ / ID / เบอร์โทร / พื้นที่ / ทักษะ…"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+      </div>
+
+      {error && <p className="mb-4 text-sm text-destructive">{error}</p>}
+
+      {/* Table */}
+      <Card>
+        <CardHeader className="pb-2">
+          <CardTitle className="text-base">
+            {search ? `ผลการค้นหา (${filtered.length})` : `อาสาสมัครทั้งหมด (${volunteers.length})`}
+          </CardTitle>
         </CardHeader>
-        <CardContent>
-          <form onSubmit={handleLookup} className="flex gap-3">
-            <div className="flex-1">
-              <Label htmlFor="vid" className="sr-only">
-                Volunteer ID
-              </Label>
-              <Input
-                id="vid"
-                placeholder="เช่น VOL-00000001"
-                value={volunteerId}
-                onChange={(e) => setVolunteerId(e.target.value)}
-              />
+        <CardContent className="p-0">
+          {loading ? (
+            <div className="flex justify-center py-12 text-sm text-muted-foreground">
+              กำลังโหลด…
             </div>
-            <Button type="submit" disabled={loading}>
-              {loading ? "กำลังค้นหา…" : "ค้นหา"}
-            </Button>
-          </form>
-          {error && (
-            <p className="mt-2 text-sm text-destructive">{error}</p>
+          ) : filtered.length === 0 ? (
+            <div className="flex flex-col items-center py-12 text-sm text-muted-foreground gap-3">
+              <p>{search ? "ไม่พบอาสาสมัครที่ตรงกับการค้นหา" : "ยังไม่มีอาสาสมัคร"}</p>
+              {!search && (
+                <Button variant="outline" onClick={() => setRegisterOpen(true)}>
+                  ลงทะเบียนคนแรก
+                </Button>
+              )}
+            </div>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>ID</TableHead>
+                  <TableHead>ชื่อ</TableHead>
+                  <TableHead>โทร</TableHead>
+                  <TableHead>อีเมล</TableHead>
+                  <TableHead>พื้นที่</TableHead>
+                  <TableHead>ทักษะ</TableHead>
+                  <TableHead>GPS</TableHead>
+                  <TableHead>สถานะ</TableHead>
+                  <TableHead>เปลี่ยนสถานะ</TableHead>
+                  <TableHead>โปรไฟล์</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {filtered.map((v) => (
+                  <TableRow key={v.volunteer_id}>
+                    <TableCell className="font-mono text-xs">{v.volunteer_id}</TableCell>
+                    <TableCell className="font-medium">{v.name}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">{v.phone}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">
+                      {v.email ?? "—"}
+                    </TableCell>
+                    <TableCell className="text-xs">{v.area}</TableCell>
+                    <TableCell>
+                      <div className="flex flex-wrap gap-1">
+                        {v.skills.map((s) => (
+                          <Badge key={s} variant="outline" className="text-xs">
+                            {s}
+                          </Badge>
+                        ))}
+                      </div>
+                    </TableCell>
+                    <TableCell className="font-mono text-xs text-muted-foreground">
+                      {v.last_lat != null && v.last_lng != null
+                        ? `${v.last_lat.toFixed(4)}, ${v.last_lng.toFixed(4)}`
+                        : "—"}
+                    </TableCell>
+                    <TableCell>
+                      <AvailabilityBadge status={v.availability} />
+                    </TableCell>
+                    <TableCell>
+                      <Button
+                        size="sm"
+                        variant={v.availability === "available" ? "outline" : "default"}
+                        disabled={updating === v.volunteer_id}
+                        onClick={() => toggleAvailability(v)}
+                        className="text-xs whitespace-nowrap"
+                      >
+                        {updating === v.volunteer_id
+                          ? "กำลังอัปเดต…"
+                          : v.availability === "available"
+                          ? "→ ปฏิบัติงาน"
+                          : "→ พร้อมรับงาน"}
+                      </Button>
+                    </TableCell>
+                    <TableCell>
+                      <a
+                        href={`/volunteer/${v.volunteer_id}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-xs text-primary hover:underline"
+                      >
+                        ดู →
+                      </a>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
           )}
         </CardContent>
       </Card>
 
-      {/* Result */}
-      {volunteer && (
-        <Card>
-          <CardHeader className="flex flex-row items-start justify-between pb-3">
-            <div>
-              <CardTitle className="text-lg">{volunteer.name}</CardTitle>
-              <p className="mt-0.5 font-mono text-xs text-muted-foreground">
-                {volunteer.volunteer_id}
-              </p>
-            </div>
-            <AvailabilityBadge status={volunteer.availability} />
-          </CardHeader>
-          <CardContent>
-            <Table>
-              <TableBody>
-                <TableRow>
-                  <TableHead className="w-32">โทรศัพท์</TableHead>
-                  <TableCell>{volunteer.phone}</TableCell>
-                </TableRow>
-                <TableRow>
-                  <TableHead>อีเมล</TableHead>
-                  <TableCell>{volunteer.email ?? "—"}</TableCell>
-                </TableRow>
-                <TableRow>
-                  <TableHead>พื้นที่</TableHead>
-                  <TableCell>{volunteer.area}</TableCell>
-                </TableRow>
-                <TableRow>
-                  <TableHead>ทักษะ</TableHead>
-                  <TableCell>
-                    <div className="flex flex-wrap gap-1.5">
-                      {volunteer.skills.map((s) => (
-                        <Badge key={s} variant="secondary">
-                          {s}
-                        </Badge>
-                      ))}
-                    </div>
-                  </TableCell>
-                </TableRow>
-                <TableRow>
-                  <TableHead>GPS</TableHead>
-                  <TableCell className="font-mono text-xs">
-                    {volunteer.last_lat != null && volunteer.last_lng != null
-                      ? `${volunteer.last_lat.toFixed(5)}, ${volunteer.last_lng.toFixed(5)}`
-                      : "—"}
-                  </TableCell>
-                </TableRow>
-                <TableRow>
-                  <TableHead>ลงทะเบียน</TableHead>
-                  <TableCell className="text-xs text-muted-foreground">
-                    {new Date(volunteer.created_at).toLocaleString("th-TH")}
-                  </TableCell>
-                </TableRow>
-              </TableBody>
-            </Table>
-
-            {/* Volunteer App link */}
-            <div className="mt-4">
-              <a
-                href={`/volunteer/${volunteer.volunteer_id}`}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-sm text-primary underline-offset-4 hover:underline"
-              >
-                เปิดหน้า Volunteer App →
-              </a>
-            </div>
-          </CardContent>
-        </Card>
-      )}
-
       <RegisterVolunteerDialog
         open={registerOpen}
         onOpenChange={setRegisterOpen}
-        onSuccess={(id) => {
-          setVolunteerId(id);
+        onSuccess={() => {
           setRegisterOpen(false);
+          load();
         }}
       />
     </>
-  );
-}
-
-function AvailabilityBadge({ status }: { status: string }) {
-  if (status === "available") {
-    return (
-      <Badge className="bg-emerald-500/15 text-emerald-400 hover:bg-emerald-500/20">
-        พร้อมรับงาน
-      </Badge>
-    );
-  }
-  return (
-    <Badge className="bg-amber-500/15 text-amber-400 hover:bg-amber-500/20">
-      กำลังปฏิบัติงาน
-    </Badge>
   );
 }
