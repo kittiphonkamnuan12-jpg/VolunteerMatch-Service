@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::handlers::match_handler::{pick_volunteer_with_expansion, skill_fallbacks};
+use crate::handlers::match_handler::{pick_volunteer_with_expansion, skill_fallbacks, MAX_REMATCH_RADIUS_KM};
 use crate::models::match_model::{skills_for_incident_type, Match};
 use crate::models::volunteer::Volunteer;
 use crate::notification_client::{Location, NotificationPayload, VictimInfo, VolunteerInfo};
@@ -175,6 +175,7 @@ async fn process_status_update(state: &Arc<AppState>, update: StatusUpdateMessag
                 task_title: None,
                 incident_id: existing.incident_id.clone(),
                 incident_type: existing.incident_type.clone().unwrap_or_default(),
+                status: update.status.clone(),
                 urgency: None,
                 volunteers_needed: Some(existing.volunteers_needed),
                 location_id: Some(vol.area.clone()),
@@ -266,7 +267,7 @@ async fn process_status_update(state: &Arc<AppState>, update: StatusUpdateMessag
                     if candidates.is_empty() {
                         continue;
                     }
-                    if let Some((v, _)) = pick_volunteer_with_expansion(&candidates, None, None) {
+                    if let Some((v, _)) = pick_volunteer_with_expansion(&candidates, None, None, Some(MAX_REMATCH_RADIUS_KM)) {
                         picked = Some(v.clone());
                         break;
                     }
@@ -291,6 +292,8 @@ async fn process_status_update(state: &Arc<AppState>, update: StatusUpdateMessag
                     requester_email: req_email.clone(),
                     requester_phone: req_phone.clone(),
                     volunteers_needed: vol_needed,
+                    task_lat: None,
+                    task_lng: None,
                 };
 
                 if let Err(e) = state_clone.db.create_match(&new_match).await {
@@ -342,6 +345,7 @@ async fn process_status_update(state: &Arc<AppState>, update: StatusUpdateMessag
                         task_title: None,
                         incident_id: iid.clone(),
                         incident_type: itype.clone(),
+                        status: "pending".to_string(),
                         urgency: None,
                         volunteers_needed: Some(vol_needed),
                         location_id: Some(volunteer.area.clone()),
@@ -426,6 +430,8 @@ mod tests {
             requester_email: None,
             requester_phone: None,
             volunteers_needed: 1,
+            task_lat: None,
+            task_lng: None,
         }
     }
 

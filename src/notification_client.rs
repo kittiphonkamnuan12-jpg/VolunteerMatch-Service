@@ -33,6 +33,7 @@ pub struct NotificationPayload {
     pub task_title: Option<String>,
     pub incident_id: Option<String>,
     pub incident_type: String,
+    pub status: String,
     pub urgency: Option<String>,
     pub volunteers_needed: Option<i32>,
     pub location_id: Option<String>,

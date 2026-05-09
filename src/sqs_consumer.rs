@@ -193,7 +193,7 @@ async fn process_request(state: &Arc<AppState>, req: DisasterRequest) -> bool {
             };
             if candidates.is_empty() { continue; }
 
-            if let Some((v, _)) = pick_volunteer_with_expansion(&candidates, task_lat, task_lng) {
+            if let Some((v, _)) = pick_volunteer_with_expansion(&candidates, task_lat, task_lng, None) {
                 picked = Some(v.clone());
                 break;
             }
@@ -216,6 +216,8 @@ async fn process_request(state: &Arc<AppState>, req: DisasterRequest) -> bool {
             requester_email: requester_email.clone(),
             requester_phone: requester_phone.clone(),
             volunteers_needed: req.volunteers_needed,
+            task_lat,
+            task_lng,
         };
 
         if let Err(e) = state.db.create_match(&new_match).await {
@@ -261,6 +263,7 @@ async fn process_request(state: &Arc<AppState>, req: DisasterRequest) -> bool {
                 task_title: req.description.clone(),
                 incident_id: req.incident_id.clone(),
                 incident_type: req.incident_type.clone(),
+                status: "pending".to_string(),
                 urgency: req.urgency.clone(),
                 volunteers_needed: Some(req.volunteers_needed),
                 location_id: Some(volunteer.area.clone()),

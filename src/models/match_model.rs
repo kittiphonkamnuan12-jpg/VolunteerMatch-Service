@@ -21,6 +21,9 @@ pub struct Match {
     pub requester_phone: Option<String>,
     /// จำนวนอาสาที่ต้องการทั้งหมดสำหรับ request นี้
     pub volunteers_needed: i32,
+    /// GPS ของจุดเกิดเหตุ (เก็บไว้สำหรับ rematch เพื่อ filter ระยะทาง)
+    pub task_lat: Option<f64>,
+    pub task_lng: Option<f64>,
 }
 
 /// derive required_skills จาก incident_type

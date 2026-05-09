@@ -10,6 +10,7 @@ use crate::models::volunteer::Volunteer;
 use crate::notification_client::{NotificationPayload, Location, VolunteerInfo, VictimInfo};
 
 const RADIUS_STEPS_KM: &[f64] = &[50.0, 100.0, 200.0];
+pub const MAX_REMATCH_RADIUS_KM: f64 = 300.0;
 
 pub(crate) fn haversine_km(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
     let r = 6371.0_f64;
@@ -40,12 +41,13 @@ pub(crate) fn pick_volunteer_within<'a>(
         .map(|(v, _)| v)
 }
 
-/// ลอง radius steps (50→100→200km) แล้ว unlimited
-/// คืน (volunteer, note)
+/// ลอง radius steps (50→100→200km) แล้ว unlimited หรือถ้ามี cap_km จะหยุดที่ cap นั้น
+/// cap_km=None → unlimited (initial match); cap_km=Some(r) → hard cap (rematch)
 pub(crate) fn pick_volunteer_with_expansion<'a>(
     candidates: &'a [Volunteer],
     task_lat: Option<f64>,
     task_lng: Option<f64>,
+    cap_km: Option<f64>,
 ) -> Option<(&'a Volunteer, String)> {
     for &radius in RADIUS_STEPS_KM {
         if let Some(v) = pick_volunteer_within(candidates, task_lat, task_lng, radius) {
@@ -57,14 +59,27 @@ pub(crate) fn pick_volunteer_with_expansion<'a>(
             return Some((v, note));
         }
     }
-    // unlimited — เลือกคนแรกที่มี GPS
     if task_lat.is_some() && task_lng.is_some() {
-        if let Some(v) = candidates.iter().find(|v| v.last_lat.is_some() && v.last_lng.is_some()) {
-            return Some((v, "matched with no radius limit".to_string()));
+        match cap_km {
+            Some(cap) => {
+                // rematch: hard cap — ไม่เลือกคนที่อยู่เกิน cap km
+                pick_volunteer_within(candidates, task_lat, task_lng, cap)
+                    .map(|v| (v, format!("matched within {}km cap", cap)))
+            }
+            None => {
+                // initial match: unlimited — เลือกคนที่ใกล้ที่สุดที่มี GPS
+                candidates
+                    .iter()
+                    .find(|v| v.last_lat.is_some() && v.last_lng.is_some())
+                    .map(|v| (v, "matched with no radius limit".to_string()))
+            }
         }
+    } else if cap_km.is_none() {
+        // ไม่มี GPS เลย และไม่มี cap — เลือกคนแรก
+        candidates.first().map(|v| (v, "matched without GPS (no coordinates available)".to_string()))
+    } else {
+        None
     }
-    // ไม่มี GPS เลย — เลือกคนแรก
-    candidates.first().map(|v| (v, "matched without GPS (no coordinates available)".to_string()))
 }
 
 /// skill fallback: คืน skill subsets ที่ลดหลั่นลง
@@ -170,7 +185,7 @@ pub async fn match_volunteer(
                 if candidates.is_empty() { continue; }
 
                 if let Some((v, radius_note)) = pick_volunteer_with_expansion(
-                    &candidates, req.task_lat, req.task_lng,
+                    &candidates, req.task_lat, req.task_lng, None,
                 ) {
                     let note = if skill_idx > 0 {
                         let s = format!("skill fallback to {:?}", skills);
@@ -197,6 +212,8 @@ pub async fn match_volunteer(
                 requester_email: req.requester_email.clone(),
                 requester_phone: req.requester_phone.clone(),
                 volunteers_needed,
+                task_lat: req.task_lat,
+                task_lng: req.task_lng,
             };
 
             state.db.create_match(&new_match).await?;
@@ -233,6 +250,7 @@ pub async fn match_volunteer(
                     task_title: req.description.clone(),
                     incident_id: req.incident_id.clone(),
                     incident_type: req.incident_type.clone(),
+                    status: "pending".to_string(),
                     urgency: None,
                     volunteers_needed: Some(volunteers_needed),
                     location_id: Some(volunteer.area.clone()),
@@ -370,17 +388,22 @@ pub async fn update_match_status(
         state.db.update_volunteer_availability(&existing.volunteer_id, "available").await?;
     }
 
-    let messenger = state.messenger.clone();
-    let mid = match_id.clone();
-    let tid = request_id.clone();
-    let vid = existing.volunteer_id.clone();
-    let iid = existing.incident_id.clone();
-    let sc = new_status.clone();
-    tokio::spawn(async move {
-        if let Err(e) = messenger.publish_match_status_changed(&mid, &tid, &vid, iid.as_deref(), &sc).await {
-            log::error!("SNS publish failed: {}", e);
-        }
-    });
+    // declined → ไม่ publish ทันที รอ rematch ก่อน
+    // ถ้า rematch สำเร็จ จะไม่ต้อง publish declined เลย
+    // ถ้า rematch ล้มเหลว rematch block จะ publish declined + exhausted
+    if new_status != "declined" {
+        let messenger = state.messenger.clone();
+        let mid = match_id.clone();
+        let tid = request_id.clone();
+        let vid = existing.volunteer_id.clone();
+        let iid = existing.incident_id.clone();
+        let sc = new_status.clone();
+        tokio::spawn(async move {
+            if let Err(e) = messenger.publish_match_status_changed(&mid, &tid, &vid, iid.as_deref(), &sc).await {
+                log::error!("SNS publish failed: {}", e);
+            }
+        });
+    }
 
     // Notify when volunteer accepted or completed
     if new_status == "accepted" || new_status == "completed" {
@@ -391,12 +414,14 @@ pub async fn update_match_status(
                 _ => (13.7563, 100.5018),
             };
             let incident_type = existing.incident_type.clone().unwrap_or_default();
+            let status_str = new_status.clone();
             let payload = NotificationPayload {
                 match_id: match_id.clone(),
                 task_id: request_id.clone(),
                 task_title: None,
                 incident_id: existing.incident_id.clone(),
                 incident_type,
+                status: status_str,
                 urgency: None,
                 volunteers_needed: None,
                 location_id: Some(vol.area.clone()),
@@ -426,11 +451,15 @@ pub async fn update_match_status(
     if new_status == "declined" {
         let state_clone = state.clone();
         let req_id = request_id.clone();
+        let orig_match_id = match_id.clone();
+        let orig_vol_id = existing.volunteer_id.clone();
         let itype = existing.incident_type.clone().unwrap_or_default();
         let iid = existing.incident_id.clone();
         let req_email = existing.requester_email.clone();
         let req_phone = existing.requester_phone.clone();
         let vol_needed = existing.volunteers_needed;
+        let task_lat = existing.task_lat;
+        let task_lng = existing.task_lng;
 
         tokio::spawn(async move {
             let active_count = match state_clone.db.count_active_matches_for_request(&req_id).await {
@@ -476,7 +505,10 @@ pub async fn update_match_status(
                     };
                     if candidates.is_empty() { continue; }
 
-                    if let Some((v, _)) = pick_volunteer_with_expansion(&candidates, None, None) {
+                    // ใช้ task coords ที่เก็บไว้ + hard cap เพื่อไม่เลือกคนที่ไกลเกิน MAX_REMATCH_RADIUS_KM
+                    if let Some((v, _)) = pick_volunteer_with_expansion(
+                        &candidates, task_lat, task_lng, Some(MAX_REMATCH_RADIUS_KM),
+                    ) {
                         picked = Some(v.clone());
                         break;
                     }
@@ -499,6 +531,8 @@ pub async fn update_match_status(
                     requester_email: req_email.clone(),
                     requester_phone: req_phone.clone(),
                     volunteers_needed: vol_needed,
+                    task_lat,
+                    task_lng,
                 };
 
                 if let Err(e) = state_clone.db.create_match(&new_match).await {
@@ -540,6 +574,7 @@ pub async fn update_match_status(
                         task_title: None,
                         incident_id: iid.clone(),
                         incident_type: itype.clone(),
+                        status: "pending".to_string(),
                         urgency: None,
                         volunteers_needed: Some(vol_needed),
                         location_id: Some(volunteer.area.clone()),
@@ -569,11 +604,26 @@ pub async fn update_match_status(
             }
 
             if newly_matched == 0 {
-                log::warn!("[REMATCH] request_id={} — no volunteers available, exhausted", req_id);
+                // rematch ล้มเหลวจริงๆ — ตอนนี้ค่อย publish declined + exhausted
+                log::warn!("[REMATCH] request_id={} — no volunteers within {}km, exhausted", req_id, MAX_REMATCH_RADIUS_KM);
                 let messenger = state_clone.messenger.clone();
-                let r = req_id.clone();
+                let mid2 = orig_match_id.clone();
+                let tid2 = req_id.clone();
+                let vid2 = orig_vol_id.clone();
+                let iid3 = iid.clone();
                 tokio::spawn(async move {
                     if let Err(e) = messenger
+                        .publish_match_status_changed(&mid2, &tid2, &vid2, iid3.as_deref(), "declined")
+                        .await
+                    {
+                        log::error!("SNS publish_declined failed: {}", e);
+                    }
+                });
+
+                let messenger2 = state_clone.messenger.clone();
+                let r = req_id.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = messenger2
                         .publish_match_exhausted(&r, iid.as_deref(), "no_available_volunteers")
                         .await
                     {

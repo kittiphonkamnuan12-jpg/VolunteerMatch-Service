@@ -197,8 +197,9 @@ impl DbRepository for Db {
         sqlx::query(
             "INSERT INTO matches \
              (match_id, request_id, volunteer_id, status, matched_at, \
-              incident_id, incident_type, requester_email, requester_phone, volunteers_needed) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+              incident_id, incident_type, requester_email, requester_phone, volunteers_needed, \
+              task_lat, task_lng) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         )
         .bind(&m.match_id)
         .bind(&m.request_id)
@@ -210,6 +211,8 @@ impl DbRepository for Db {
         .bind(&m.requester_email)
         .bind(&m.requester_phone)
         .bind(m.volunteers_needed)
+        .bind(m.task_lat)
+        .bind(m.task_lng)
         .execute(&self.pool)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -223,7 +226,8 @@ impl DbRepository for Db {
     ) -> Result<Option<Match>, AppError> {
         sqlx::query_as::<_, Match>(
             "SELECT match_id, request_id, volunteer_id, status, matched_at, \
-             incident_id, incident_type, requester_email, requester_phone, volunteers_needed \
+             incident_id, incident_type, requester_email, requester_phone, volunteers_needed, \
+             task_lat, task_lng \
              FROM matches WHERE request_id = $1 AND volunteer_id = $2 LIMIT 1",
         )
         .bind(request_id)
@@ -236,7 +240,8 @@ impl DbRepository for Db {
     async fn find_match_by_id(&self, match_id: &str) -> Result<Option<Match>, AppError> {
         sqlx::query_as::<_, Match>(
             "SELECT match_id, request_id, volunteer_id, status, matched_at, \
-             incident_id, incident_type, requester_email, requester_phone, volunteers_needed \
+             incident_id, incident_type, requester_email, requester_phone, volunteers_needed, \
+             task_lat, task_lng \
              FROM matches WHERE match_id = $1",
         )
         .bind(match_id)
@@ -259,7 +264,8 @@ impl DbRepository for Db {
     async fn find_active_match_by_request_id(&self, request_id: &str) -> Result<Option<Match>, AppError> {
         sqlx::query_as::<_, Match>(
             "SELECT match_id, request_id, volunteer_id, status, matched_at, \
-             incident_id, incident_type, requester_email, requester_phone, volunteers_needed \
+             incident_id, incident_type, requester_email, requester_phone, volunteers_needed, \
+             task_lat, task_lng \
              FROM matches WHERE request_id = $1 AND status IN ('pending', 'accepted') \
              ORDER BY matched_at DESC LIMIT 1",
         )
@@ -330,7 +336,8 @@ impl DbRepository for Db {
     async fn list_matches(&self) -> Result<Vec<Match>, AppError> {
         sqlx::query_as::<_, Match>(
             "SELECT match_id, request_id, volunteer_id, status, matched_at, \
-             incident_id, incident_type, requester_email, requester_phone, volunteers_needed \
+             incident_id, incident_type, requester_email, requester_phone, volunteers_needed, \
+             task_lat, task_lng \
              FROM matches ORDER BY matched_at DESC",
         )
         .fetch_all(&self.pool)
