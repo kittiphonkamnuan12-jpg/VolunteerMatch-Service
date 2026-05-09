@@ -208,6 +208,11 @@ async fn process_status_update(state: &Arc<AppState>, update: StatusUpdateMessag
         let req_email = existing.requester_email.clone();
         let req_phone = existing.requester_phone.clone();
         let vol_needed = existing.volunteers_needed;
+        // Bug fix: ดึง GPS จุดเกิดเหตุและข้อมูล match เดิมสำหรับ publish declined ภายหลัง
+        let task_lat = existing.task_lat;
+        let task_lng = existing.task_lng;
+        let orig_match_id = existing.match_id.clone();
+        let orig_vol_id = existing.volunteer_id.clone();
 
         tokio::spawn(async move {
             let active_count =
@@ -267,7 +272,8 @@ async fn process_status_update(state: &Arc<AppState>, update: StatusUpdateMessag
                     if candidates.is_empty() {
                         continue;
                     }
-                    if let Some((v, _)) = pick_volunteer_with_expansion(&candidates, None, None, Some(MAX_REMATCH_RADIUS_KM)) {
+                    // Bug fix: ใช้ task_lat/task_lng จาก existing match แทน None
+                    if let Some((v, _)) = pick_volunteer_with_expansion(&candidates, task_lat, task_lng, Some(MAX_REMATCH_RADIUS_KM)) {
                         picked = Some(v.clone());
                         break;
                     }
@@ -292,8 +298,8 @@ async fn process_status_update(state: &Arc<AppState>, update: StatusUpdateMessag
                     requester_email: req_email.clone(),
                     requester_phone: req_phone.clone(),
                     volunteers_needed: vol_needed,
-                    task_lat: None,
-                    task_lng: None,
+                    task_lat, // Bug fix: ใช้ task_lat จาก existing match แทน None
+                    task_lng, // Bug fix: ใช้ task_lng จาก existing match แทน None
                 };
 
                 if let Err(e) = state_clone.db.create_match(&new_match).await {
@@ -376,13 +382,28 @@ async fn process_status_update(state: &Arc<AppState>, update: StatusUpdateMessag
 
             if newly_matched == 0 {
                 warn!(
-                    "[STATUS-SQS/REMATCH] request_id={} — no volunteers, exhausted",
-                    req_id
+                    "[STATUS-SQS/REMATCH] request_id={} — no volunteers within {}km, exhausted",
+                    req_id, MAX_REMATCH_RADIUS_KM
                 );
+                // Bug fix: publish declined ก่อน (เหมือน match_handler.rs) แล้วค่อย publish exhausted
                 let messenger = state_clone.messenger.clone();
-                let r = req_id.clone();
+                let mid2 = orig_match_id.clone();
+                let tid2 = req_id.clone();
+                let vid2 = orig_vol_id.clone();
+                let iid3 = iid.clone();
                 tokio::spawn(async move {
                     if let Err(e) = messenger
+                        .publish_match_status_changed(&mid2, &tid2, &vid2, iid3.as_deref(), "declined")
+                        .await
+                    {
+                        error!("[STATUS-SQS/REMATCH] SNS publish_declined failed: {}", e);
+                    }
+                });
+
+                let messenger2 = state_clone.messenger.clone();
+                let r = req_id.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = messenger2
                         .publish_match_exhausted(&r, iid.as_deref(), "no_available_volunteers")
                         .await
                     {

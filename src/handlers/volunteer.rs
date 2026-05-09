@@ -1,4 +1,4 @@
-use actix_web::{get, patch, post, put, web, HttpResponse};
+use actix_web::{get, patch, post, web, HttpResponse};
 use chrono::Utc;
 use uuid::Uuid;
 use log::info;

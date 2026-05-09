@@ -1,7 +1,7 @@
 use actix_web::{patch, post, web, HttpResponse};
 use chrono::Utc;
 use uuid::Uuid;
-use log::{info, warn};
+use log::info;
 
 use crate::AppState;
 use crate::errors::AppError;
@@ -904,6 +904,8 @@ mod tests {
             requester_email: None,
             requester_phone: None,
             volunteers_needed: 1,
+            task_lat: Some(13.7563),
+            task_lng: Some(100.5018),
         };
 
         let db = MockDb::new()
@@ -944,6 +946,8 @@ mod tests {
             requester_email: None,
             requester_phone: None,
             volunteers_needed: 1,
+            task_lat: None,
+            task_lng: None,
         };
         let db = MockDb::new().with_volunteer(vol).with_match(existing);
         let app = test::init_service(
