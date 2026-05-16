@@ -361,8 +361,14 @@ pub async fn run_rematch(state: Arc<AppState>, ctx: RematchContext) {
             return;
         }
         crate::metrics::MATCH_CREATED_TOTAL.inc();
+        // Saga compensation: if marking volunteer busy fails, roll back the match
+        // to prevent a zombie match (pending match with still-available volunteer).
         if let Err(e) = state.db.update_volunteer_availability(&volunteer.volunteer_id, Availability::Busy.as_str()).await {
-            error!("[REMATCH] update_availability failed: {}", e);
+            error!("[REMATCH] update_availability failed — rolling back match {}: {}", new_match.match_id, e);
+            if let Err(rb) = state.db.update_match_status(&new_match.match_id, "failed").await {
+                error!("[REMATCH] rollback update_match_status also failed: {}", rb);
+            }
+            return;
         }
 
         exclude_ids.push(volunteer.volunteer_id.clone());

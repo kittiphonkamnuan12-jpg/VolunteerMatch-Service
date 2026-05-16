@@ -254,6 +254,8 @@ async fn main() -> std::io::Result<()> {
                     .service(handlers::match_handler::update_match_status),
             )
     })
+    // Graceful shutdown: stop accepting new requests, wait up to 30s for in-flight to finish
+    .shutdown_timeout(30)
     .bind((host, port))?
     .run()
     .await

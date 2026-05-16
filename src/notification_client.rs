@@ -171,42 +171,86 @@ impl NotificationClient {
             payload.match_id, payload.volunteer.id, payload.victim.email
         );
 
-        // ── HTTP call ─────────────────────────────────────────────────────────
-        let result = self.client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .json(payload)
-            .send()
-            .await;
+        // ── Retry loop: up to 3 attempts, exponential backoff, transient only ─
+        const MAX_ATTEMPTS: u32 = 3;
+        let mut attempt = 0u32;
 
-        match result {
-            Err(e) => {
-                error!("[NOTIFICATION] request failed: {}", e);
-                self.circuit.lock().unwrap().on_failure();
-                Err(AppError::Internal(format!("Notification service error: {}", e)))
-            }
-            Ok(response) if response.status().is_success() => {
-                let body: NotificationResponse = response.json().await.unwrap_or(NotificationResponse {
-                    message: None,
-                    notification_id: None,
-                    status: None,
-                });
-                info!("[NOTIFICATION] sent successfully | match_id={}", payload.match_id);
-                self.circuit.lock().unwrap().on_success();
-                Ok(body)
-            }
-            Ok(response) => {
-                let status = response.status();
-                let error_text = response.text().await.unwrap_or_default();
-                error!("[NOTIFICATION] failed | status={} error={}", status, error_text);
-                self.circuit.lock().unwrap().on_failure();
-                Err(AppError::Internal(format!(
-                    "Notification service returned {}: {}",
-                    status, error_text
-                )))
+        loop {
+            attempt += 1;
+            let result = self.client
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .json(payload)
+                .send()
+                .await;
+
+            match result {
+                Err(e) => {
+                    // Network / timeout error — transient, retry
+                    if attempt < MAX_ATTEMPTS {
+                        let delay = retry_delay(attempt);
+                        warn!(
+                            "[NOTIFICATION] attempt {}/{} failed (retry in {}ms): {}",
+                            attempt, MAX_ATTEMPTS, delay.as_millis(), e
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    error!("[NOTIFICATION] all {} attempts failed: {}", MAX_ATTEMPTS, e);
+                    self.circuit.lock().unwrap().on_failure();
+                    return Err(AppError::Internal(format!("Notification service error: {}", e)));
+                }
+                Ok(response) if response.status().is_success() => {
+                    let body: NotificationResponse = response.json().await.unwrap_or(NotificationResponse {
+                        message: None,
+                        notification_id: None,
+                        status: None,
+                    });
+                    if attempt > 1 {
+                        info!("[NOTIFICATION] sent successfully on attempt {} | match_id={}", attempt, payload.match_id);
+                    } else {
+                        info!("[NOTIFICATION] sent successfully | match_id={}", payload.match_id);
+                    }
+                    self.circuit.lock().unwrap().on_success();
+                    return Ok(body);
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    let error_text = response.text().await.unwrap_or_default();
+                    // 5xx = transient (server error), retry; 4xx = permanent, don't retry
+                    if status.is_server_error() && attempt < MAX_ATTEMPTS {
+                        let delay = retry_delay(attempt);
+                        warn!(
+                            "[NOTIFICATION] attempt {}/{} got {} (retry in {}ms)",
+                            attempt, MAX_ATTEMPTS, status, delay.as_millis()
+                        );
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    error!("[NOTIFICATION] failed | status={} error={}", status, error_text);
+                    self.circuit.lock().unwrap().on_failure();
+                    return Err(AppError::Internal(format!(
+                        "Notification service returned {}: {}",
+                        status, error_text
+                    )));
+                }
             }
         }
     }
+}
+
+/// Retry delay: 500ms → 1s → 2s with ±25% jitter (attempt is 1-based).
+fn retry_delay(attempt: u32) -> Duration {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let base_ms: u64 = 500 * (1u64 << (attempt - 1)); // 500, 1000, 2000
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let window = base_ms / 4;
+    let offset = (nanos as u64 % (window * 2 + 1)) as i64 - window as i64;
+    let ms = (base_ms as i64 + offset).max(100) as u64;
+    Duration::from_millis(ms)
 }
 
 // ── Unit tests (CircuitBreaker only — no HTTP mocking needed) ─────────────────

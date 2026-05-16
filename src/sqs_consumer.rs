@@ -4,6 +4,7 @@ use serde::Deserialize;
 use tracing::{info, warn, error};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use crate::AppState;
 use crate::matching::{
@@ -54,6 +55,8 @@ pub async fn run(sqs: SqsClient, sns: SnsClient, queue_url: String, state: Arc<A
     info!("[SQS] consumer started — polling {}", queue_url);
     crate::metrics::SQS_CONSUMER_ACTIVE.inc();
 
+    let mut backoff_secs: u64 = 1;
+
     loop {
         let output = match sqs
             .receive_message()
@@ -65,12 +68,15 @@ pub async fn run(sqs: SqsClient, sns: SnsClient, queue_url: String, state: Arc<A
         {
             Ok(o) => {
                 health.store(true, Ordering::Relaxed);
+                backoff_secs = 1; // reset on success
                 o
             }
             Err(e) => {
                 health.store(false, Ordering::Relaxed);
-                error!("[SQS] receive_message failed: {}", e);
-                tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+                let sleep = jitter(backoff_secs);
+                error!("[SQS] receive_message failed (retry in {}ms): {}", sleep.as_millis(), e);
+                tokio::time::sleep(sleep).await;
+                backoff_secs = (backoff_secs * 2).min(60);
                 continue;
             }
         };
@@ -143,7 +149,13 @@ async fn process_body(state: &Arc<AppState>, body: &str) -> bool {
     }
 }
 
-/// Returns true = message should be deleted, false = keep for retry
+/// Returns true = delete message from SQS, false = leave it for retry.
+///
+/// DLQ CONTRACT: the SQS queue must be configured with a Dead Letter Queue
+/// and maxReceiveCount (e.g. 5). When this function returns `false` repeatedly
+/// for the same message (DB unavailable, transient errors), SQS will automatically
+/// move it to the DLQ after maxReceiveCount attempts, preventing infinite loops.
+/// Parse/validation failures always return `true` (permanent discard — no DLQ needed).
 async fn process_request(state: &Arc<AppState>, req: DisasterRequest) -> bool {
     if req.volunteers_needed <= 0 {
         warn!("[SQS] request_id={} volunteers_needed<=0, skipping", req.request_id);
@@ -203,8 +215,14 @@ async fn process_request(state: &Arc<AppState>, req: DisasterRequest) -> bool {
             return false;
         }
         crate::metrics::MATCH_CREATED_TOTAL.inc();
+        // Saga compensation: if marking volunteer busy fails, roll back the match
+        // to prevent a zombie match (pending match with still-available volunteer).
         if let Err(e) = state.db.update_volunteer_availability(&volunteer.volunteer_id, Availability::Busy.as_str()).await {
-            error!("[SQS] update_availability failed: {}", e);
+            error!("[SQS] update_availability failed — rolling back match {}: {}", new_match.match_id, e);
+            if let Err(rb) = state.db.update_match_status(&new_match.match_id, "failed").await {
+                error!("[SQS] rollback update_match_status also failed: {}", rb);
+            }
+            return false;
         }
 
         exclude_ids.push(volunteer.volunteer_id.clone());
@@ -276,4 +294,21 @@ async fn delete_message(sqs: &SqsClient, queue_url: &str, receipt_handle: &str) 
     {
         error!("[SQS] delete_message failed: {}", e);
     }
+}
+
+/// Exponential backoff duration with ±25% jitter.
+/// base_secs should already be capped before calling.
+fn jitter(base_secs: u64) -> Duration {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    // cheap pseudo-random: low bits of current nanoseconds
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let base_ms = base_secs * 1000;
+    // ±25% window
+    let window = base_ms / 4;
+    let offset = (nanos as u64 % (window * 2 + 1)) as i64 - window as i64;
+    let ms = (base_ms as i64 + offset).max(100) as u64;
+    Duration::from_millis(ms)
 }

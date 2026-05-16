@@ -3,6 +3,7 @@ use tracing::{error, info, warn};
 use serde::Deserialize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use crate::matching::{
     Availability, MatchStatus, RematchContext, NotifyContext,
@@ -22,6 +23,8 @@ pub async fn run(sqs: SqsClient, queue_url: String, state: Arc<AppState>, health
     info!("[STATUS-SQS] consumer started — polling {}", queue_url);
     crate::metrics::SQS_CONSUMER_ACTIVE.inc();
 
+    let mut backoff_secs: u64 = 1;
+
     loop {
         let output = match sqs
             .receive_message()
@@ -33,12 +36,15 @@ pub async fn run(sqs: SqsClient, queue_url: String, state: Arc<AppState>, health
         {
             Ok(o) => {
                 health.store(true, Ordering::Relaxed);
+                backoff_secs = 1; // reset on success
                 o
             }
             Err(e) => {
                 health.store(false, Ordering::Relaxed);
-                error!("[STATUS-SQS] receive_message failed: {}", e);
-                tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+                let sleep = jitter(backoff_secs);
+                error!("[STATUS-SQS] receive_message failed (retry in {}ms): {}", sleep.as_millis(), e);
+                tokio::time::sleep(sleep).await;
+                backoff_secs = (backoff_secs * 2).min(60);
                 continue;
             }
         };
@@ -80,7 +86,13 @@ pub async fn run(sqs: SqsClient, queue_url: String, state: Arc<AppState>, health
     }
 }
 
-/// Returns true = delete message, false = keep for retry
+/// Returns true = delete message from SQS, false = leave it for retry.
+///
+/// DLQ CONTRACT: configure the SQS queue with a Dead Letter Queue and
+/// maxReceiveCount (e.g. 5). Returning `false` on transient DB failures
+/// causes SQS to retry and eventually route to DLQ after maxReceiveCount.
+/// Business-logic discards (unknown status, invalid transition) return `true`
+/// — these are permanent failures that should not go to DLQ.
 async fn process_status_update(state: &Arc<AppState>, update: StatusUpdateMessage) -> bool {
     // pending = no action
     if update.status == "pending" {
@@ -210,6 +222,20 @@ async fn delete_message(sqs: &SqsClient, queue_url: &str, receipt_handle: &str) 
     {
         error!("[STATUS-SQS] delete_message failed: {}", e);
     }
+}
+
+/// Exponential backoff duration with ±25% jitter.
+fn jitter(base_secs: u64) -> Duration {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let base_ms = base_secs * 1000;
+    let window = base_ms / 4;
+    let offset = (nanos as u64 % (window * 2 + 1)) as i64 - window as i64;
+    let ms = (base_ms as i64 + offset).max(100) as u64;
+    Duration::from_millis(ms)
 }
 
 #[cfg(test)]
