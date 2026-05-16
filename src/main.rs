@@ -14,6 +14,7 @@ use uuid::Uuid;
 use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
+mod cache;
 mod db;
 mod errors;
 mod handlers;
@@ -25,6 +26,7 @@ mod notification_client;
 mod sqs_consumer;
 mod sqs_status_consumer;
 
+use cache::CachedDb;
 use db::{Db, DbRepository};
 use messaging::{Messenger, MessengerTrait};
 use notification_client::NotificationClient;
@@ -138,7 +140,32 @@ async fn main() -> std::io::Result<()> {
         .timeout_config(sqs_timeout_config)
         .load()
         .await;
-    let db: Arc<dyn DbRepository> = Arc::new(Db::new(pool));
+    let base_db: Arc<dyn DbRepository> = Arc::new(Db::new(pool));
+
+    // Optionally wrap with Redis cache-aside layer
+    let db: Arc<dyn DbRepository> = match std::env::var("REDIS_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(redis_url) => {
+            let cfg = deadpool_redis::Config::from_url(&redis_url);
+            match cfg.create_pool(Some(deadpool_redis::Runtime::Tokio1)) {
+                Ok(pool) => {
+                    info!("[CACHE] Redis connected — volunteer cache enabled (TTL=60s)");
+                    Arc::new(CachedDb::new(Arc::clone(&base_db), pool))
+                }
+                Err(e) => {
+                    tracing::warn!("[CACHE] Redis pool creation failed — running without cache: {}", e);
+                    base_db
+                }
+            }
+        }
+        None => {
+            info!("[CACHE] REDIS_URL not set — running without cache");
+            base_db
+        }
+    };
+
     let messenger: Arc<dyn MessengerTrait> = Arc::new(Messenger::new(sns_client));
 
     let notification_service_url = std::env::var("NOTIFICATION_SERVICE_URL")

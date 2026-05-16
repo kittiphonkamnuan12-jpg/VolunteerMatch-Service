@@ -31,5 +31,7 @@ utoipa = { version = "4", features = ["actix_extras", "chrono", "uuid"] }
 utoipa-swagger-ui = { version = "7", features = ["actix-web"] }
 async-trait = "0.1"
 actix-cors = "0.7.1"
+deadpool-redis = { version = "0.18", features = ["rt_tokio_1"] }
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
 
 [dev-dependencies]
