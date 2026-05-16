@@ -250,6 +250,7 @@ async fn main() -> std::io::Result<()> {
                     .service(handlers::volunteer::get_volunteer_profile)
                     .service(handlers::volunteer::update_availability)
                     .service(handlers::volunteer::list_matches)
+                    .service(handlers::volunteer::archive_old_matches)
                     .service(handlers::match_handler::match_volunteer)
                     .service(handlers::match_handler::update_match_status),
             )

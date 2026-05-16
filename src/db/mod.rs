@@ -42,9 +42,14 @@ pub trait DbRepository: Send + Sync {
     async fn update_match_status(&self, match_id: &str, status: &str) -> Result<(), AppError>;
     /// ดึง volunteer_id ทั้งหมดที่ declined สำหรับ request นี้
     async fn find_declined_volunteer_ids(&self, request_id: &str) -> Result<Vec<String>, AppError>;
-    /// ดึง volunteer ทั้งหมด
+    /// ดึง volunteer พร้อม pagination — คืน (items, total_count)
+    async fn list_volunteers_paged(&self, limit: i64, offset: i64) -> Result<(Vec<Volunteer>, i64), AppError>;
+    /// ดึง match พร้อม pagination — คืน (items, total_count)
+    async fn list_matches_paged(&self, limit: i64, offset: i64) -> Result<(Vec<Match>, i64), AppError>;
+    /// archive matches terminal เก่ากว่า cutoff_days วัน — คืนจำนวนแถวที่ archived
+    async fn archive_old_matches(&self, cutoff_days: i32) -> Result<u64, AppError>;
+    // ── legacy (kept for internal use, not exposed via API) ──────────────────
     async fn list_volunteers(&self) -> Result<Vec<Volunteer>, AppError>;
-    /// ดึง match ทั้งหมด
     async fn list_matches(&self) -> Result<Vec<Match>, AppError>;
     /// ตรวจสอบว่า DB ยังตอบสนองอยู่
     async fn ping(&self) -> Result<(), AppError>;
@@ -297,6 +302,62 @@ impl DbRepository for Db {
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
         Ok(rows.into_iter().map(|(id,)| id).collect())
+    }
+
+    async fn list_volunteers_paged(&self, limit: i64, offset: i64) -> Result<(Vec<Volunteer>, i64), AppError> {
+        let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM volunteers")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+
+        let items = sqlx::query_as::<_, Volunteer>(
+            "SELECT volunteer_id, name, phone, email, skills, area, availability, \
+             last_lat, last_lng, location_updated_at, created_at \
+             FROM volunteers ORDER BY created_at DESC LIMIT $1 OFFSET $2",
+        )
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+
+        Ok((items, total.0))
+    }
+
+    async fn list_matches_paged(&self, limit: i64, offset: i64) -> Result<(Vec<Match>, i64), AppError> {
+        let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM matches")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+
+        let items = sqlx::query_as::<_, Match>(
+            "SELECT match_id, request_id, volunteer_id, status, matched_at, \
+             incident_id, incident_type, requester_email, requester_phone, volunteers_needed, \
+             task_lat, task_lng \
+             FROM matches ORDER BY matched_at DESC LIMIT $1 OFFSET $2",
+        )
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+
+        Ok((items, total.0))
+    }
+
+    async fn archive_old_matches(&self, cutoff_days: i32) -> Result<u64, AppError> {
+        let rows = sqlx::query(
+            "UPDATE matches SET archived_at = NOW() \
+             WHERE archived_at IS NULL \
+             AND status IN ('completed', 'declined', 'failed') \
+             AND matched_at < NOW() - ($1 || ' days')::INTERVAL",
+        )
+        .bind(cutoff_days)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+        .rows_affected();
+        Ok(rows)
     }
 
     async fn list_volunteers(&self) -> Result<Vec<Volunteer>, AppError> {

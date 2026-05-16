@@ -1,11 +1,22 @@
-use actix_web::{get, patch, post, web, HttpResponse};
+use actix_web::{delete, get, patch, post, web, HttpResponse};
 use chrono::Utc;
+use serde::Deserialize;
 use uuid::Uuid;
 use tracing::info;
 
 use crate::AppState;
 use crate::errors::AppError;
 use crate::matching::{Availability, THAILAND_LAT_RANGE, THAILAND_LNG_RANGE};
+
+#[derive(Deserialize)]
+pub struct PaginationParams {
+    #[serde(default = "default_limit")]
+    limit: i64,
+    #[serde(default)]
+    offset: i64,
+}
+
+fn default_limit() -> i64 { 50 }
 use crate::models::volunteer::{
     RegisterVolunteerRequest, RegisterVolunteerResponse,
     UpdateLocationRequest, LocationResponse, Volunteer, VolunteerProfile,
@@ -199,11 +210,21 @@ pub async fn get_volunteer_profile(
     }))
 }
 
-/// GET /volunteers — list ทุกคน
+/// GET /volunteers?limit=50&offset=0
 #[get("/volunteers")]
-pub async fn list_volunteers(state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
-    let volunteers = state.db.list_volunteers().await?;
-    Ok(HttpResponse::Ok().json(volunteers))
+pub async fn list_volunteers(
+    state: web::Data<AppState>,
+    query: web::Query<PaginationParams>,
+) -> Result<HttpResponse, AppError> {
+    let limit = query.limit.clamp(1, 200);
+    let offset = query.offset.max(0);
+    let (items, total) = state.db.list_volunteers_paged(limit, offset).await?;
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    })))
 }
 
 /// PATCH /volunteers/{volunteer_id}/availability — เปลี่ยน status (available/busy/completed)
@@ -242,11 +263,47 @@ pub async fn update_availability(
     })))
 }
 
-/// GET /matches — list ทุก match
+/// GET /matches?limit=50&offset=0
 #[get("/matches")]
-pub async fn list_matches(state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
-    let matches = state.db.list_matches().await?;
-    Ok(HttpResponse::Ok().json(matches))
+pub async fn list_matches(
+    state: web::Data<AppState>,
+    query: web::Query<PaginationParams>,
+) -> Result<HttpResponse, AppError> {
+    let limit = query.limit.clamp(1, 200);
+    let offset = query.offset.max(0);
+    let (items, total) = state.db.list_matches_paged(limit, offset).await?;
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    })))
+}
+
+/// DELETE /v1/admin/matches/archive?cutoff_days=90
+/// Archives completed/declined/failed matches older than cutoff_days.
+/// Archived matches stay in DB (soft-delete) and are excluded from active queries.
+#[delete("/admin/matches/archive")]
+pub async fn archive_old_matches(
+    state: web::Data<AppState>,
+    query: web::Query<std::collections::HashMap<String, String>>,
+) -> Result<HttpResponse, AppError> {
+    let cutoff_days: i32 = query
+        .get("cutoff_days")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(90);
+
+    if cutoff_days < 1 {
+        return Err(AppError::BadRequest("cutoff_days must be >= 1".to_string()));
+    }
+
+    let archived = state.db.archive_old_matches(cutoff_days).await?;
+    info!("[ARCHIVE] archived {} matches older than {} days", archived, cutoff_days);
+
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "archived": archived,
+        "cutoff_days": cutoff_days,
+    })))
 }
 
 #[cfg(test)]

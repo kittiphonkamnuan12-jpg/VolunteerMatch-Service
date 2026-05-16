@@ -169,6 +169,24 @@ impl DbRepository for MockDb {
             .collect())
     }
 
+    async fn list_volunteers_paged(&self, limit: i64, offset: i64) -> Result<(Vec<Volunteer>, i64), AppError> {
+        let all: Vec<Volunteer> = self.volunteers.lock().unwrap().values().cloned().collect();
+        let total = all.len() as i64;
+        let items = all.into_iter().skip(offset as usize).take(limit as usize).collect();
+        Ok((items, total))
+    }
+
+    async fn list_matches_paged(&self, limit: i64, offset: i64) -> Result<(Vec<Match>, i64), AppError> {
+        let all = self.matches.lock().unwrap().clone();
+        let total = all.len() as i64;
+        let items = all.into_iter().skip(offset as usize).take(limit as usize).collect();
+        Ok((items, total))
+    }
+
+    async fn archive_old_matches(&self, _cutoff_days: i32) -> Result<u64, AppError> {
+        Ok(0) // no-op in tests
+    }
+
     async fn list_volunteers(&self) -> Result<Vec<Volunteer>, AppError> {
         Ok(self.volunteers.lock().unwrap().values().cloned().collect())
     }
