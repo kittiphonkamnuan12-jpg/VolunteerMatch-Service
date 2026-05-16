@@ -34,11 +34,6 @@ pub trait DbRepository: Send + Sync {
         exclude_ids: &[String],
     ) -> Result<Vec<Volunteer>, AppError>;
     async fn create_match(&self, m: &Match) -> Result<(), AppError>;
-    async fn find_match_by_task_volunteer(
-        &self,
-        request_id: &str,
-        volunteer_id: &str,
-    ) -> Result<Option<Match>, AppError>;
     async fn find_match_by_id(&self, match_id: &str) -> Result<Option<Match>, AppError>;
     async fn has_active_match(&self, request_id: &str) -> Result<bool, AppError>;
     async fn find_active_match_by_request_id(&self, request_id: &str) -> Result<Option<Match>, AppError>;
@@ -217,24 +212,6 @@ impl DbRepository for Db {
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
         Ok(())
-    }
-
-    async fn find_match_by_task_volunteer(
-        &self,
-        request_id: &str,
-        volunteer_id: &str,
-    ) -> Result<Option<Match>, AppError> {
-        sqlx::query_as::<_, Match>(
-            "SELECT match_id, request_id, volunteer_id, status, matched_at, \
-             incident_id, incident_type, requester_email, requester_phone, volunteers_needed, \
-             task_lat, task_lng \
-             FROM matches WHERE request_id = $1 AND volunteer_id = $2 LIMIT 1",
-        )
-        .bind(request_id)
-        .bind(volunteer_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))
     }
 
     async fn find_match_by_id(&self, match_id: &str) -> Result<Option<Match>, AppError> {

@@ -1,13 +1,15 @@
-use actix_web::{middleware, web, App, HttpServer};
+use actix_web::{web, App, HttpServer};
 use actix_web::middleware::from_fn;
 use actix_cors::Cors;
 use aws_config::BehaviorVersion;
 use aws_config::timeout::TimeoutConfig;
 use sqlx::postgres::PgPoolOptions;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use dotenv::dotenv;
-use log::info;
+use tracing::info;
+use tracing_actix_web::TracingLogger;
 use uuid::Uuid;
 use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
@@ -15,7 +17,9 @@ use utoipa_swagger_ui::SwaggerUi;
 mod db;
 mod errors;
 mod handlers;
+mod matching;
 mod messaging;
+mod metrics;
 mod models;
 mod notification_client;
 mod sqs_consumer;
@@ -29,6 +33,8 @@ pub struct AppState {
     pub db: Arc<dyn DbRepository>,
     pub messenger: Arc<dyn MessengerTrait>,
     pub notification_client: Arc<NotificationClient>,
+    pub sqs_disaster_healthy: Option<Arc<AtomicBool>>,
+    pub sqs_status_healthy: Option<Arc<AtomicBool>>,
 }
 
 #[cfg(test)]
@@ -85,7 +91,15 @@ async fn trace_id_middleware(
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     dotenv().ok();
-    env_logger::init_from_env(env_logger::Env::default().default_filter_or("info"));
+    tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    metrics::init();
 
     let database_url = std::env::var("DATABASE_URL")
         .expect("DATABASE_URL must be set");
@@ -137,37 +151,45 @@ async fn main() -> std::io::Result<()> {
     }
     let notification_client = Arc::new(NotificationClient::new(notification_service_url));
 
+    // SQS health flags — Some(flag) = consumer enabled, None = disabled
+    let sqs_queue_url = std::env::var("SQS_QUEUE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let sqs_status_queue_url = std::env::var("SQS_STATUS_UPDATE_QUEUE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    let sqs_disaster_healthy = sqs_queue_url.as_ref().map(|_| Arc::new(AtomicBool::new(true)));
+    let sqs_status_healthy = sqs_status_queue_url.as_ref().map(|_| Arc::new(AtomicBool::new(true)));
+
     let app_state = Arc::new(AppState {
         db: Arc::clone(&db),
         messenger: Arc::clone(&messenger),
         notification_client: Arc::clone(&notification_client),
+        sqs_disaster_healthy: sqs_disaster_healthy.clone(),
+        sqs_status_healthy: sqs_status_healthy.clone(),
     });
 
     // Spawn SQS consumer for new disaster requests
-    let sqs_queue_url = std::env::var("SQS_QUEUE_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
     if let Some(queue_url) = sqs_queue_url {
         let consumer_state = Arc::clone(&app_state);
         let consumer_sqs = aws_sdk_sqs::Client::new(&sqs_aws_cfg);
         let consumer_sns = aws_sdk_sns::Client::new(&sqs_aws_cfg);
+        let health_flag = sqs_disaster_healthy.unwrap();
         tokio::spawn(async move {
-            sqs_consumer::run(consumer_sqs, consumer_sns, queue_url, consumer_state).await;
+            sqs_consumer::run(consumer_sqs, consumer_sns, queue_url, consumer_state, health_flag).await;
         });
     } else {
         info!("[SQS] SQS_QUEUE_URL not set — disaster-request consumer disabled");
     }
 
-    // Spawn SQS consumer for volunteer status updates (raw message, no SNS envelope)
-    // Queue: arn:aws:sqs:us-east-1:533266968147:update-status-volunteers
-    let sqs_status_queue_url = std::env::var("SQS_STATUS_UPDATE_QUEUE_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    // Spawn SQS consumer for volunteer status updates
     if let Some(queue_url) = sqs_status_queue_url {
         let consumer_state = Arc::clone(&app_state);
         let consumer_sqs = aws_sdk_sqs::Client::new(&sqs_aws_cfg);
+        let health_flag = sqs_status_healthy.unwrap();
         tokio::spawn(async move {
-            sqs_status_consumer::run(consumer_sqs, queue_url, consumer_state).await;
+            sqs_status_consumer::run(consumer_sqs, queue_url, consumer_state, health_flag).await;
         });
     } else {
         info!("[STATUS-SQS] SQS_STATUS_UPDATE_QUEUE_URL not set — status-update consumer disabled");
@@ -183,6 +205,7 @@ async fn main() -> std::io::Result<()> {
     info!("Swagger UI: http://{}:{}/swagger-ui/", host, port);
 
     let openapi = ApiDoc::openapi();
+    let prometheus = metrics::build_prometheus();
 
     HttpServer::new(move || {
         let state = web::Data::from(Arc::clone(&app_state));
@@ -201,6 +224,7 @@ async fn main() -> std::io::Result<()> {
                         .into()
                     }),
             )
+            .wrap(prometheus.clone())
             .wrap(
                 Cors::default()
                     .allow_any_origin()
@@ -208,8 +232,8 @@ async fn main() -> std::io::Result<()> {
                     .allow_any_header()
                     .expose_any_header()
             )
+            .wrap(TracingLogger::default())
             .wrap(from_fn(trace_id_middleware))
-            .wrap(middleware::Logger::default())
             // Swagger UI
             .service(
                 SwaggerUi::new("/swagger-ui/{_:.*}")

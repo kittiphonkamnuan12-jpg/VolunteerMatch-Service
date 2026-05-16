@@ -3,7 +3,7 @@ use aws_sdk_sns::Client as SnsClient;
 use serde_json::{json, Value};
 use uuid::Uuid;
 use chrono::Utc;
-use log::{info, error};
+use tracing::{info, error};
 
 use crate::errors::AppError;
 

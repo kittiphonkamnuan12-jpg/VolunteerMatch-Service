@@ -1,10 +1,11 @@
 use actix_web::{get, patch, post, web, HttpResponse};
 use chrono::Utc;
 use uuid::Uuid;
-use log::info;
+use tracing::info;
 
 use crate::AppState;
 use crate::errors::AppError;
+use crate::matching::{Availability, THAILAND_LAT_RANGE, THAILAND_LNG_RANGE};
 use crate::models::volunteer::{
     RegisterVolunteerRequest, RegisterVolunteerResponse,
     UpdateLocationRequest, LocationResponse, Volunteer, VolunteerProfile,
@@ -45,7 +46,7 @@ pub async fn register_volunteer(
         email: req.email,
         skills: req.skills,
         area: req.area,
-        availability: "available".to_string(),
+        availability: Availability::Available.as_str().to_string(),
         last_lat: None,
         last_lng: None,
         location_updated_at: None,
@@ -86,7 +87,7 @@ pub async fn update_location(
     let volunteer_id = path.into_inner();
     let req = body.into_inner();
 
-    if !(5.5..=20.5).contains(&req.lat) || !(97.5..=105.7).contains(&req.lng) {
+    if !THAILAND_LAT_RANGE.contains(&req.lat) || !THAILAND_LNG_RANGE.contains(&req.lng) {
         return Err(AppError::BadRequest(
             "invalid coordinates: lat/lng out of Thailand bounds".to_string(),
         ));
@@ -106,7 +107,7 @@ pub async fn update_location(
             .publish_location_updated(&vid, req.lat, req.lng)
             .await
         {
-            log::error!("async publish failed: {}", e);
+            tracing::error!("async publish failed: {}", e);
         }
     });
 
@@ -218,7 +219,7 @@ pub async fn update_availability(
         .and_then(|v| v.as_str())
         .ok_or_else(|| AppError::BadRequest("availability is required".to_string()))?;
 
-    if !["available", "busy"].contains(&availability) {
+    if ![Availability::Available.as_str(), Availability::Busy.as_str()].contains(&availability) {
         return Err(AppError::BadRequest(
             "availability must be 'available' or 'busy'".to_string(),
         ));

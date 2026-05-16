@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::db::DbRepository;
 use crate::errors::AppError;
+use crate::matching::{Availability, MatchStatus};
 use crate::messaging::MessengerTrait;
 use crate::models::match_model::Match;
 use crate::models::volunteer::Volunteer;
@@ -92,7 +93,7 @@ impl DbRepository for MockDb {
         let vols = self.volunteers.lock().unwrap();
         Ok(vols
             .values()
-            .filter(|v| v.availability == "available")
+            .filter(|v| v.availability == Availability::Available.as_str())
             .filter(|v| required_skills.iter().all(|s| v.skills.contains(s)))
             .cloned()
             .collect())
@@ -106,7 +107,7 @@ impl DbRepository for MockDb {
         let vols = self.volunteers.lock().unwrap();
         Ok(vols
             .values()
-            .filter(|v| v.availability == "available")
+            .filter(|v| v.availability == Availability::Available.as_str())
             .filter(|v| required_skills.iter().all(|s| v.skills.contains(s)))
             .filter(|v| !exclude_ids.contains(&v.volunteer_id))
             .cloned()
@@ -118,19 +119,6 @@ impl DbRepository for MockDb {
         Ok(())
     }
 
-    async fn find_match_by_task_volunteer(
-        &self,
-        request_id: &str,
-        volunteer_id: &str,
-    ) -> Result<Option<Match>, AppError> {
-        let matches = self.matches.lock().unwrap();
-        Ok(matches
-            .iter()
-            .find(|m| m.request_id == request_id && m.volunteer_id == volunteer_id)
-            .cloned())
-    }
-
-
     async fn find_match_by_id(&self, match_id: &str) -> Result<Option<Match>, AppError> {
         let matches = self.matches.lock().unwrap();
         Ok(matches.iter().find(|m| m.match_id == match_id).cloned())
@@ -138,13 +126,13 @@ impl DbRepository for MockDb {
 
     async fn has_active_match(&self, request_id: &str) -> Result<bool, AppError> {
         let matches = self.matches.lock().unwrap();
-        Ok(matches.iter().any(|m| m.request_id == request_id && (m.status == "pending" || m.status == "accepted")))
+        Ok(matches.iter().any(|m| m.request_id == request_id && (m.status == MatchStatus::Pending.as_str() || m.status == MatchStatus::Accepted.as_str())))
     }
 
     async fn find_active_match_by_request_id(&self, request_id: &str) -> Result<Option<Match>, AppError> {
         let matches = self.matches.lock().unwrap();
         Ok(matches.iter()
-            .filter(|m| m.request_id == request_id && (m.status == "pending" || m.status == "accepted"))
+            .filter(|m| m.request_id == request_id && (m.status == MatchStatus::Pending.as_str() || m.status == MatchStatus::Accepted.as_str()))
             .last()
             .cloned())
     }
@@ -152,14 +140,14 @@ impl DbRepository for MockDb {
     async fn count_active_matches_for_request(&self, request_id: &str) -> Result<i64, AppError> {
         let matches = self.matches.lock().unwrap();
         Ok(matches.iter()
-            .filter(|m| m.request_id == request_id && (m.status == "pending" || m.status == "accepted"))
+            .filter(|m| m.request_id == request_id && (m.status == MatchStatus::Pending.as_str() || m.status == MatchStatus::Accepted.as_str()))
             .count() as i64)
     }
 
     async fn find_active_volunteer_ids_for_request(&self, request_id: &str) -> Result<Vec<String>, AppError> {
         let matches = self.matches.lock().unwrap();
         Ok(matches.iter()
-            .filter(|m| m.request_id == request_id && (m.status == "pending" || m.status == "accepted"))
+            .filter(|m| m.request_id == request_id && (m.status == MatchStatus::Pending.as_str() || m.status == MatchStatus::Accepted.as_str()))
             .map(|m| m.volunteer_id.clone())
             .collect())
     }
@@ -176,7 +164,7 @@ impl DbRepository for MockDb {
         let matches = self.matches.lock().unwrap();
         Ok(matches
             .iter()
-            .filter(|m| m.request_id == request_id && m.status == "declined")
+            .filter(|m| m.request_id == request_id && m.status == MatchStatus::Declined.as_str())
             .map(|m| m.volunteer_id.clone())
             .collect())
     }
@@ -237,6 +225,8 @@ pub fn make_state(db: MockDb) -> actix_web::web::Data<AppState> {
         db: Arc::new(db),
         messenger: Arc::new(MockMessenger),
         notification_client: Arc::new(NotificationClient::new(None)),
+        sqs_disaster_healthy: None,
+        sqs_status_healthy: None,
     })
 }
 
@@ -248,7 +238,7 @@ pub fn test_volunteer(id: &str) -> Volunteer {
         email: None,
         skills: vec!["driving".to_string()],
         area: "BKK".to_string(),
-        availability: "available".to_string(),
+        availability: Availability::Available.as_str().to_string(),
         // Bangkok center GPS
         last_lat: Some(13.7563),
         last_lng: Some(100.5018),

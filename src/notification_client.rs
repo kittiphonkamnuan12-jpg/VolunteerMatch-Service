@@ -2,7 +2,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use log::{info, warn, error};
+use tracing::{info, warn, error};
 
 use crate::errors::AppError;
 
@@ -83,6 +83,7 @@ impl CircuitBreaker {
             if since.elapsed() >= self.reset_timeout {
                 info!("[CIRCUIT] reset timeout elapsed — transitioning to half-open");
                 self.state = CircuitState::HalfOpen;
+                crate::metrics::CIRCUIT_BREAKER_STATE.set(1);
             }
         }
         !matches!(self.state, CircuitState::Open { .. })
@@ -93,6 +94,7 @@ impl CircuitBreaker {
             info!("[CIRCUIT] notification circuit closed — downstream recovered");
         }
         self.state = CircuitState::Closed { failures: 0 };
+        crate::metrics::CIRCUIT_BREAKER_STATE.set(0);
     }
 
     fn on_failure(&mut self) {
@@ -114,6 +116,7 @@ impl CircuitBreaker {
             };
             warn!("[CIRCUIT] notification circuit OPEN — {}", reason);
             self.state = CircuitState::Open { since: Instant::now() };
+            crate::metrics::CIRCUIT_BREAKER_STATE.set(2);
         }
     }
 }
