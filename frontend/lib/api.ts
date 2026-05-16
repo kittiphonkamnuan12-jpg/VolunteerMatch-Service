@@ -76,8 +76,9 @@ async function apiFetch<T>(
 // ── Volunteer API ──────────────────────────────────────────────────────────
 
 export const volunteerApi = {
-  list() {
-    return apiFetch<Volunteer[]>("/volunteers");
+  async list() {
+    const res = await apiFetch<Volunteer[] | { items: Volunteer[] }>("/volunteers");
+    return Array.isArray(res) ? res : (res.items ?? []);
   },
 
   register(body: RegisterVolunteerRequest) {
@@ -118,8 +119,9 @@ export const volunteerApi = {
 // ── Match API ──────────────────────────────────────────────────────────────
 
 export const matchApi = {
-  list() {
-    return apiFetch<Match[]>("/matches");
+  async list() {
+    const res = await apiFetch<Match[] | { items: Match[] }>("/matches");
+    return Array.isArray(res) ? res : (res.items ?? []);
   },
 
   create(requestId: string, body: MatchRequest) {
